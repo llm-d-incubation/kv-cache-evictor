@@ -178,12 +178,11 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 	parentModTimes := make(map[string]time.Time)
 	var filesDeleted uint64
 	var bytesFreed int64
+	storageEventsRequired := d.storageEventsRequired()
 
 	for _, path := range batch {
-		// On shutdown, stop deleting but still report the files already
-		// deleted in this batch below. Otherwise their BlockRemoved events are lost.
-		if err := d.limiter.acquire(ctx); err != nil {
-			break
+		if storageEventsRequired && d.publisher == nil {
+			continue
 		}
 		info, err := filemeta.Stat(path)
 		if err != nil {
@@ -195,23 +194,31 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 		if time.Since(info.AccessTime) < d.cfg.FileAccessTimeThreshold {
 			continue
 		}
-		parent := ""
-		if folderQueue != nil {
-			parent = filepath.Dir(path)
-			if _, seen := parentModTimes[parent]; !seen && d.cfg.DirCleanupTTL > 0 {
-				parentModTimes[parent] = filemeta.DirModTime(parent)
-			}
-		}
 		var (
 			blockHash   uint64
 			blockHashOK bool
 			modelName   string
 			modelNameOK bool
 		)
-		if d.publisher != nil {
+		if storageEventsRequired {
 			blockHash, blockHashOK = blockHashFromPath(path)
 			if blockHashOK {
 				modelName, modelNameOK = d.modelNameWithRetry(ctx, path, logger)
+			}
+			if !blockHashOK || !modelNameOK {
+				continue
+			}
+		}
+		// On shutdown, stop deleting but still report the files already
+		// deleted in this batch below. Otherwise their BlockRemoved events are lost.
+		if err := d.limiter.acquire(ctx); err != nil {
+			break
+		}
+		parent := ""
+		if folderQueue != nil {
+			parent = filepath.Dir(path)
+			if _, seen := parentModTimes[parent]; !seen && d.cfg.DirCleanupTTL > 0 {
+				parentModTimes[parent] = filemeta.DirModTime(parent)
 			}
 		}
 
@@ -354,6 +361,10 @@ func (d *Deleter) releasePaths(paths []string) {
 	}
 }
 
+func (d *Deleter) storageEventsRequired() bool {
+	return d.publisher != nil || (d.cfg != nil && d.cfg.StorageEventsEndpoint != "")
+}
+
 // DeletionLimiter applies one deletion rate across all users that share it.
 type DeletionLimiter struct {
 	mu       sync.Mutex
@@ -472,7 +483,7 @@ func (d *Deleter) modelName(path string) (string, bool) {
 
 func (d *Deleter) modelConfigPath(path string) (string, bool) {
 	relative, err := filepath.Rel(d.cachePath, path)
-	if err != nil {
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
 		return "", false
 	}
 	parts := strings.Split(relative, string(os.PathSeparator))
@@ -481,7 +492,13 @@ func (d *Deleter) modelConfigPath(path string) (string, bool) {
 	}
 	match := rankDirPattern.FindStringSubmatch(parts[0])
 	if match == nil {
-		return "", false
+		if len(parts) < 6 || len(parts[3]) < 2 || len(parts[3]) > 4 {
+			return "", false
+		}
+		if _, err := strconv.ParseUint(parts[3], 16, 64); err != nil {
+			return "", false
+		}
+		return filepath.Join(d.cachePath, parts[0], "config.json"), true
 	}
 	return filepath.Join(d.cachePath, match[1], "config.json"), true
 }
@@ -489,7 +506,7 @@ func (d *Deleter) modelConfigPath(path string) (string, bool) {
 func (d *Deleter) modelNameWithRetry(ctx context.Context, path string, logger *slog.Logger) (string, bool) {
 	configPath, ok := d.modelConfigPath(path)
 	if !ok {
-		// The path is not under a <model>_r<rank> directory, so there is no
+		// The path is not under a supported model layout, so there is no
 		// config.json to wait for.
 		return "", false
 	}

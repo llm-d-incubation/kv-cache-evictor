@@ -33,12 +33,44 @@ filesystem/
 
 ## Cache layout
 
-The scanner handles these cache shapes:
+The scanner handles two cache layouts.
+
+A cold `.bin` file is a `.bin` file whose access time is at least `FILE_ACCESS_TIME_THRESHOLD_MINUTES` old.
+
+### Current vLLM filesystem layout
+
+The current vLLM `FileMapper` writes the model base directory and rank directories as siblings:
 
 ```text
-<cache-root>/<model>_r<rank>/<hex-bucket>/<block-bucket>/*.bin
-<cache-root>/<model>/<rank>/<dtype>/<hex-bucket>/<block-bucket>/*.bin
+<cache-root>/
+├── my-model_abc123/          # <model-base>
+│   └── config.json
+├── my-model_abc123_r0/
+│   └── 9f8/                  # first hash bucket
+│       └── 6d_g0/            # second hash bucket and group
+│           └── <block-hash>.bin
+└── my-model_abc123_r1/
+    └── ...
 ```
+
+`my-model_abc123` is the safe model name plus a digest of the filesystem configuration.
+
+### Legacy recursive layout
+
+For compatibility with older filesystem caches, the scanner also handles this nested layout:
+
+```text
+<cache-root>/
+└── my-model/
+    ├── config.json
+    └── rank_0/
+        └── dtype/
+            └── ab/           # first hash bucket
+                └── de_g0/     # second hash bucket and group
+                    └── <block-hash>.bin
+```
+
+In this layout, the model directory contains both `config.json` and the rank directory.
 
 The first hex bucket is assigned to crawler workers by its value modulo 16.
 `HEX_BUCKET_LEN` must match the first-bucket name length used by the cache and must be between 2 and 4.
@@ -52,16 +84,16 @@ Files whose access time is newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are p
 | --- | --- | ---: | --- |
 | `PVC_MOUNT_PATH` | `--pvc-mount-path` | `/kv-cache` | Filesystem path that contains the PVC |
 | `CACHE_DIRECTORY` | `--cache-directory` | `kv/model-cache/models` | Cache root below `PVC_MOUNT_PATH` |
-| `CLEANUP_THRESHOLD` | `--cleanup-threshold` | `85.0` | Mounted-filesystem usage percentage that starts cold-block deletion |
-| `TARGET_THRESHOLD` | `--target-threshold` | `70.0` | Mounted-filesystem usage percentage that stops cold-block deletion |
+| `CLEANUP_THRESHOLD` | `--cleanup-threshold` | `85.0` | Mounted-filesystem usage percentage that starts cold `.bin` file deletion |
+| `TARGET_THRESHOLD` | `--target-threshold` | `70.0` | Mounted-filesystem usage percentage that stops cold `.bin` file deletion |
 | `DRY_RUN` | `--dry-run` | `false` | Log file deletion decisions and retain cache files and directories |
 | `LOG_LEVEL` | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 | `NUM_CRAWLER_PROCESSES` | `--num-crawler-processes` | `8` | Crawler workers; must be a power of two from 1 to 16 |
 | `LOGGER_INTERVAL_SECONDS` | `--logger-interval-seconds` | `0.5` | Filesystem usage check interval; decimal seconds are allowed |
 | `FILE_QUEUE_MAXSIZE` | `--file-queue-max-size` | `10000` | Maximum file-path queue capacity while deletion is on |
 | `FILE_QUEUE_MIN_SIZE` | `--file-queue-min-size` | `1000` | File-path queue depth maintained while deletion is off |
-| `DELETION_BATCH_SIZE` | `--deletion-batch-size` | `100` | Files handled per cold-block or temporary-file deletion batch |
-| `DELETION_MAX_FILES_PER_SECOND` | `--deletion-max-files-per-second` | `0.0` | Maximum combined cold-block and temporary-file deletion rate; zero means unlimited |
+| `DELETION_BATCH_SIZE` | `--deletion-batch-size` | `100` | Files handled per cold `.bin` file or temporary-file deletion batch |
+| `DELETION_MAX_FILES_PER_SECOND` | `--deletion-max-files-per-second` | `0.0` | Maximum combined cold `.bin` file and temporary-file deletion rate; zero means unlimited |
 | `FILE_ACCESS_TIME_THRESHOLD_MINUTES` | `--file-access-time-threshold-minutes` | `60.0` | Minimum access age for cold `.bin` deletion; decimal minutes are allowed |
 | `HEX_BUCKET_LEN` | `--hex-bucket-len` | `3` | First hex-bucket directory name length |
 | `ENABLE_DIR_CLEANUP` | `--enable-dir-cleanup` | `true` | Remove eligible empty cache directories |
@@ -97,18 +129,32 @@ Probe files are handled by one crawler to avoid races.
 
 ## Storage events
 
+When `STORAGE_EVENTS_ENDPOINT` is empty, the service is in disk-cleanup-only mode: cold `.bin` deletion runs without `BlockRemoved` events and does not require a model's `config.json`.
+This mode assumes no consumer keeps a storage-tier routing index for these blocks.
+
+Precise-prefix storage-tier routing requires both event types.
+Configure llm-d-router to consume KV events with `kv-events-source`,
+`precise-prefix-cache-producer`, and `prefix-cache-scorer`; enable the vLLM
+filesystem backend's `BlockStored` events with `kv_connector_extra_config.enable_events` and
+`kv_connector_extra_config.storage_events_endpoint`; and set the evictor's `STORAGE_EVENTS_ENDPOINT`
+so it publishes `BlockRemoved`.
+The router EPP must be able to subscribe to both publishers.
+Do not leave `STORAGE_EVENTS_ENDPOINT` empty in this deployment: cleanup can remove files
+without removal events, and the router storage-tier index can retain blocks that no longer exist.
+
 When `STORAGE_EVENTS_ENDPOINT` is set, the service opens a ZMQ PUB socket and publishes events after successful deletions.
 The topic is `kv@SHARED_STORAGE@<model-name>`. The model name is read from the model's `config.json` file.
-If that metadata cannot be read after retries, the service continues deleting files and skips the events of that model only.
-It reads that model's `config.json` again every 30 seconds and resumes its events once the file is readable. Events for other models are not affected.
+If that metadata cannot be read after retries, the service skips that model's `.bin` files until the metadata is readable.
+It reads that model's `config.json` again after 30 seconds when another block from that model is a deletion candidate.
+Events for other models are not affected.
+If the publisher cannot start, the service keeps eligible `.bin` files on disk;
+empty-directory and temporary-file cleanup can continue.
 
-ZMQ `tcp://` event publishing is not encrypted or authenticated. It is disabled
-by default. In standalone mode, set `events.networkPolicy.enabled` and list the
-subscriber pods in `events.networkPolicy.from`. Kubernetes combines the ingress
-allowed by every NetworkPolicy that selects the evictor Pod, so check all
-matching policies. A NetworkPolicy does not encrypt traffic; use service-mesh
-mTLS or a TLS proxy when the cluster network is not trusted. In sidecar mode,
-bind the publisher to loopback when the subscriber is in the same Pod.
+ZMQ `tcp://` event publishing is not encrypted or authenticated. It is disabled by default.
+In standalone mode, set `events.networkPolicy.enabled` and list the subscriber pods in `events.networkPolicy.from`.
+Kubernetes combines the ingress allowed by every NetworkPolicy that selects the evictor Pod, so check all matching policies. 
+A NetworkPolicy does not encrypt traffic; use service-mesh mTLS or a TLS proxy when the cluster network is not trusted.
+In sidecar mode, bind the publisher to loopback when the subscriber is in the same Pod.
 
 ## Development
 
