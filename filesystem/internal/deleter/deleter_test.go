@@ -775,3 +775,65 @@ func TestFlushBatchKeepsFlushSolePendingPathOwner(t *testing.T) {
 		t.Fatal("Run's deferred cleanup removed a path requeued after flush released it")
 	}
 }
+
+func TestBlockHashFromPath(t *testing.T) {
+	sha256Hex := "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	tests := []struct {
+		name string
+		file string
+		want uint64
+		ok   bool
+	}{
+		{name: "8-byte hash", file: "0000000000000001.bin", want: 1, ok: true},
+		{name: "sha256 hash", file: sha256Hex + ".bin", want: 0xd15d6c15b0f00a08, ok: true},
+		{name: "xxhash 128-bit hash", file: "0123456789abcdeffedcba9876543210.bin", want: 0xfedcba9876543210, ok: true},
+		{name: "uppercase hex", file: "0123456789ABCDEFFEDCBA9876543210.bin", want: 0xfedcba9876543210, ok: true},
+		{name: "too short", file: "00000000000001.bin", ok: false},
+		{name: "odd number of hex characters", file: "00000000000000001.bin", ok: false},
+		{name: "not hex", file: "000000000000000g0000000000000001.bin", ok: false},
+		{name: "wrong suffix", file: sha256Hex + ".tmp", ok: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, ok := blockHashFromPath(filepath.Join("/cache", "model_r0", "abc", "de_g0", test.file))
+			if ok != test.ok || got != test.want {
+				t.Fatalf("blockHashFromPath(%q) = %#x, %v; want %#x, %v", test.file, got, ok, test.want, test.ok)
+			}
+		})
+	}
+}
+
+func TestFlushPublishesFullWidthBlockHashes(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	metadataDir := filepath.Join(cachePath, "model_digest")
+	if err := os.MkdirAll(metadataDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(metadataDir, "config.json"), []byte(`{"model_name":"test-model"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bucket := filepath.Join(cachePath, "model_digest_r0", "9f8", "6d_g0")
+	if err := os.MkdirAll(bucket, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	filePath := filepath.Join(bucket, "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.bin")
+	if err := os.WriteFile(filePath, []byte("cache"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
+	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
+	deleter, _ := newTestDeleter(cfg, publisher)
+	deleter.flush(context.Background(), []string{filePath}, nil, slog.New(slog.DiscardHandler))
+
+	if _, err := os.Stat(filePath); !os.IsNotExist(err) {
+		t.Fatalf("file still exists after deletion: %v", err)
+	}
+	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 0xd15d6c15b0f00a08 {
+		t.Fatalf("published hashes = %#x, want [0xd15d6c15b0f00a08]", got)
+	}
+	if deleter.publisher == nil {
+		t.Fatal("event publishing was disabled")
+	}
+}

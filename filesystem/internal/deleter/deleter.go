@@ -2,6 +2,7 @@ package deleter
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"math"
@@ -415,16 +416,24 @@ func (d *Deleter) logStopped(logger *slog.Logger) {
 	)
 }
 
+// minBlockHashHexLen is the shortest file name stem that is a block hash:
+// 8 bytes, written by caches from before the fs backend used the full hash.
+const minBlockHashHexLen = 16
+
+// blockHashFromPath returns the block hash for a cache file. The fs backend
+// names files with the full hash in hex: 64 characters for sha256, 32 for
+// xxhash, and 16 for older caches. The storage event publisher masks a stored
+// block hash to its lower 64 bits, so a removed block must be reported the
+// same way, with the last 16 hex characters of the name.
 func blockHashFromPath(path string) (uint64, bool) {
-	base := filepath.Base(path)
-	if !strings.HasSuffix(base, ".bin") {
+	value, ok := strings.CutSuffix(filepath.Base(path), ".bin")
+	if !ok || len(value) < minBlockHashHexLen {
 		return 0, false
 	}
-	value := strings.TrimSuffix(base, ".bin")
-	if len(value) != 16 {
+	if _, err := hex.DecodeString(value); err != nil {
 		return 0, false
 	}
-	parsed, err := strconv.ParseUint(value, 16, 64)
+	parsed, err := strconv.ParseUint(value[len(value)-minBlockHashHexLen:], 16, 64)
 	return parsed, err == nil
 }
 
