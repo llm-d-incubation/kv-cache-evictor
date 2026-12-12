@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/blockpath"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
 )
@@ -502,10 +503,11 @@ func TestFlushKeepsOtherModelsEventsWhenOneConfigIsMissing(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	deleter.flush(context.Background(), []string{missing, first}, make(chan string, 2), logger)
 
-	for _, path := range []string{missing, first} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("file %s still exists after deletion: %v", path, err)
-		}
+	if _, err := os.Stat(missing); err != nil {
+		t.Fatalf("model-b cache file disappeared without readable config.json: %v", err)
+	}
+	if _, err := os.Stat(first); !os.IsNotExist(err) {
+		t.Fatalf("model-a cache file still exists after deletion: %v", err)
 	}
 	if got := publisher.hashes["model-a"]; len(got) != 1 || got[0] != 2 {
 		t.Fatalf("model-a hashes after first batch = %v, want [2]", got)
@@ -532,6 +534,35 @@ func TestFlushKeepsOtherModelsEventsWhenOneConfigIsMissing(t *testing.T) {
 	if _, ok := publisher.hashes["model-b"]; ok {
 		t.Fatalf("published model-b hashes without its config.json: %v", publisher.hashes["model-b"])
 	}
+	if _, err := os.Stat(secondMissing); err != nil {
+		t.Fatalf("second model-b cache file disappeared without readable config.json: %v", err)
+	}
+}
+
+func TestFlushKeepsFilesWhenStorageEventPublisherIsUnavailable(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	first := writeCacheFile(t, cachePath, "model_digest_r0", "0000000000000001.bin")
+
+	cfg := &config.Config{
+		PVCMountPath:              root,
+		CacheDirectory:            "cache",
+		StorageEventsEndpoint:     "tcp://127.0.0.1:5570",
+		FileAccessTimeThreshold:   0,
+		DeletionMaxFilesPerSecond: 1,
+	}
+	deleter, _ := newTestDeleter(cfg, nil)
+	deleter.flush(context.Background(), []string{first}, make(chan string, 1), slog.New(slog.DiscardHandler))
+
+	if _, err := os.Stat(first); err != nil {
+		t.Fatalf("cache file disappeared even though the event publisher was unavailable: %v", err)
+	}
+	if got := deleter.filesDeleted.Load(); got != 0 {
+		t.Fatalf("deleted count = %d, want 0 while the event publisher is unavailable", got)
+	}
+	if !deleter.limiter.nextSlot.IsZero() {
+		t.Fatal("skipped cache file consumed a deletion-rate slot")
+	}
 }
 
 func TestFlushResumesModelEventsOnceConfigIsReadable(t *testing.T) {
@@ -546,16 +577,18 @@ func TestFlushResumesModelEventsOnceConfigIsReadable(t *testing.T) {
 	deleter, _ := newTestDeleter(cfg, publisher)
 	logger := slog.New(slog.DiscardHandler)
 	deleter.flush(context.Background(), []string{first}, make(chan string, 1), logger)
+	if _, err := os.Stat(first); err != nil {
+		t.Fatalf("cache file disappeared without readable config.json: %v", err)
+	}
 	if len(publisher.hashes) != 0 {
 		t.Fatalf("published hashes = %v, want none before config.json exists", publisher.hashes)
 	}
 
 	writeModelConfig(t, cachePath, "model_digest", "test-model")
-	second := writeCacheFile(t, cachePath, "model_digest_r0", "0000000000000002.bin")
-	deleter.flush(context.Background(), []string{second}, make(chan string, 1), logger)
+	deleter.flush(context.Background(), []string{first}, make(chan string, 1), logger)
 
-	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 2 {
-		t.Fatalf("test-model hashes = %v, want [2]", got)
+	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 1 {
+		t.Fatalf("test-model hashes = %v, want [1]", got)
 	}
 }
 
@@ -578,8 +611,37 @@ func TestFlushDoesNotWaitForConfigOutsideRankDirectory(t *testing.T) {
 	if ctx.Err() != nil {
 		t.Fatal("flush waited for a config.json that a path outside a rank directory cannot have")
 	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("path outside a rank directory disappeared without a model name: %v", err)
+	}
 	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 2 {
 		t.Fatalf("test-model hashes = %v, want [2]", got)
+	}
+}
+
+func TestFlushPublishesAndDeletesRecursiveLayout(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	writeModelConfig(t, cachePath, "model", "test-model")
+	bucket := filepath.Join(cachePath, "model", "rank_0", "dtype", "ab", "de_g0")
+	if err := os.MkdirAll(bucket, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(bucket, "0000000000000001.bin")
+	if err := os.WriteFile(path, []byte("cache"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
+	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
+	deleter, _ := newTestDeleter(cfg, publisher)
+	deleter.flush(context.Background(), []string{path}, make(chan string, 1), slog.New(slog.DiscardHandler))
+
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("recursive-layout cache file still exists: %v", err)
+	}
+	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 1 {
+		t.Fatalf("recursive-layout hashes = %v, want [1]", got)
 	}
 }
 
@@ -795,9 +857,9 @@ func TestBlockHashFromPath(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, ok := blockHashFromPath(filepath.Join("/cache", "model_r0", "abc", "de_g0", test.file))
+			got, ok := blockpath.BlockHashFromPath(filepath.Join("/cache", "model_r0", "abc", "de_g0", test.file))
 			if ok != test.ok || got != test.want {
-				t.Fatalf("blockHashFromPath(%q) = %#x, %v; want %#x, %v", test.file, got, ok, test.want, test.ok)
+				t.Fatalf("blockpath.BlockHashFromPath(%q) = %#x, %v; want %#x, %v", test.file, got, ok, test.want, test.ok)
 			}
 		})
 	}

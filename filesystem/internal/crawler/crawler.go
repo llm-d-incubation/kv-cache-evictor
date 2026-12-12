@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/blockpath"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/deleter"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/filemeta"
@@ -28,15 +29,16 @@ const (
 )
 
 type Stats struct {
-	Discovered      int
-	Queued          int
-	SkippedHot      int
-	StatErrors      int
-	EmptyDirs       int
-	DuplicatePaths  int
-	TmpFilesDeleted int
-	TmpFilesSkipped int
-	TmpFileErrors   int
+	Discovered             int
+	Queued                 int
+	SkippedHot             int
+	StatErrors             int
+	EmptyDirs              int
+	DuplicatePaths         int
+	InvalidEventCandidates int
+	TmpFilesDeleted        int
+	TmpFilesSkipped        int
+	TmpFileErrors          int
 }
 
 func HexModuloRanges(count int) [][2]uint64 {
@@ -139,6 +141,7 @@ func Run(
 				slog.Int("statErrors", stats.StatErrors),
 				slog.Int("emptyDirsQueued", stats.EmptyDirs),
 				slog.Int("duplicatePathsSkipped", stats.DuplicatePaths),
+				slog.Int("invalidEventCandidates", stats.InvalidEventCandidates),
 				slog.Int("queueSize", len(fileQueue)),
 			)
 		}
@@ -349,6 +352,13 @@ func offerFile(
 	}
 
 	stats.Discovered++
+	if cfg.StorageEventsEndpoint != "" {
+		cachePath := filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory)
+		if _, ok := blockpath.RemovalCandidateForPath(cachePath, path); !ok {
+			stats.InvalidEventCandidates++
+			return
+		}
+	}
 	if pendingPaths.Contains(path) {
 		stats.DuplicatePaths++
 		return
