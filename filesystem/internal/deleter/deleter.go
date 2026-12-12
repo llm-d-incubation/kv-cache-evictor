@@ -2,19 +2,16 @@ package deleter
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/blockpath"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/filemeta"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
@@ -195,13 +192,15 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 			continue
 		}
 		var (
-			blockHash   uint64
-			blockHashOK bool
-			modelName   string
-			modelNameOK bool
+			eventCandidate blockpath.RemovalCandidate
+			blockHash      uint64
+			blockHashOK    bool
+			modelName      string
+			modelNameOK    bool
 		)
 		if storageEventsRequired {
-			blockHash, blockHashOK = blockHashFromPath(path)
+			eventCandidate, blockHashOK = blockpath.RemovalCandidateForPath(d.cachePath, path)
+			blockHash = eventCandidate.BlockHash
 			if blockHashOK {
 				modelName, modelNameOK = d.modelNameWithRetry(ctx, path, logger)
 			}
@@ -427,29 +426,6 @@ func (d *Deleter) logStopped(logger *slog.Logger) {
 	)
 }
 
-// minBlockHashHexLen is the shortest file name stem that is a block hash:
-// 8 bytes, written by caches from before the fs backend used the full hash.
-const minBlockHashHexLen = 16
-
-// blockHashFromPath returns the block hash for a cache file. The fs backend
-// names files with the full hash in hex: 64 characters for sha256, 32 for
-// xxhash, and 16 for older caches. The storage event publisher masks a stored
-// block hash to its lower 64 bits, so a removed block must be reported the
-// same way, with the last 16 hex characters of the name.
-func blockHashFromPath(path string) (uint64, bool) {
-	value, ok := strings.CutSuffix(filepath.Base(path), ".bin")
-	if !ok || len(value) < minBlockHashHexLen {
-		return 0, false
-	}
-	if _, err := hex.DecodeString(value); err != nil {
-		return 0, false
-	}
-	parsed, err := strconv.ParseUint(value[len(value)-minBlockHashHexLen:], 16, 64)
-	return parsed, err == nil
-}
-
-var rankDirPattern = regexp.MustCompile(`^(.+)_r\d+$`)
-
 func (d *Deleter) modelName(path string) (string, bool) {
 	configPath, ok := d.modelConfigPath(path)
 	if !ok {
@@ -482,25 +458,7 @@ func (d *Deleter) modelName(path string) (string, bool) {
 }
 
 func (d *Deleter) modelConfigPath(path string) (string, bool) {
-	relative, err := filepath.Rel(d.cachePath, path)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
-		return "", false
-	}
-	parts := strings.Split(relative, string(os.PathSeparator))
-	if len(parts) < 2 {
-		return "", false
-	}
-	match := rankDirPattern.FindStringSubmatch(parts[0])
-	if match == nil {
-		if len(parts) < 6 || len(parts[3]) < 2 || len(parts[3]) > 4 {
-			return "", false
-		}
-		if _, err := strconv.ParseUint(parts[3], 16, 64); err != nil {
-			return "", false
-		}
-		return filepath.Join(d.cachePath, parts[0], "config.json"), true
-	}
-	return filepath.Join(d.cachePath, match[1], "config.json"), true
+	return blockpath.ModelConfigPath(d.cachePath, path)
 }
 
 func (d *Deleter) modelNameWithRetry(ctx context.Context, path string, logger *slog.Logger) (string, bool) {

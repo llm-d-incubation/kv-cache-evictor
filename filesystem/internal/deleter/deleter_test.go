@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/blockpath"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
 )
@@ -856,9 +857,9 @@ func TestBlockHashFromPath(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got, ok := blockHashFromPath(filepath.Join("/cache", "model_r0", "abc", "de_g0", test.file))
+			got, ok := blockpath.BlockHashFromPath(filepath.Join("/cache", "model_r0", "abc", "de_g0", test.file))
 			if ok != test.ok || got != test.want {
-				t.Fatalf("blockHashFromPath(%q) = %#x, %v; want %#x, %v", test.file, got, ok, test.want, test.ok)
+				t.Fatalf("blockpath.BlockHashFromPath(%q) = %#x, %v; want %#x, %v", test.file, got, ok, test.want, test.ok)
 			}
 		})
 	}
