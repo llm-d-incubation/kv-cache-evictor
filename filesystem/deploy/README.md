@@ -174,6 +174,11 @@ add an ingress rule for subscriber pods with a values file:
 ```yaml
 events:
   endpoint: tcp://*:5570
+  fsHealthPodIdentifier: SHARED_STORAGE
+  fsHealthPVCNamespace: llm-d-cache
+  fsHealthPVCName: kv-cache-pvc
+  fsHealthProbeIntervalSeconds: 30
+  fsHealthProbeTimeoutSeconds: 5
   service:
     enabled: true
     port: 5570

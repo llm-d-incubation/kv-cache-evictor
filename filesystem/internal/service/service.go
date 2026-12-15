@@ -16,8 +16,14 @@ import (
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/deleter"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/disk"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/events"
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/fshealth"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
 )
+
+type storageEventPublisher interface {
+	deleter.EventPublisher
+	fshealth.Publisher
+}
 
 const (
 	cacheRootWaitTimeout  = 5 * time.Minute
@@ -30,15 +36,9 @@ var (
 )
 
 func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
-	if err := waitForMount(ctx, cfg.PVCMountPath, logger); err != nil {
-		return err
-	}
 	cachePath := filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory)
-	if err := waitForCacheRoot(ctx, cachePath, logger); err != nil {
-		return err
-	}
 
-	var publisher deleter.EventPublisher
+	var publisher storageEventPublisher
 	if cfg.StorageEventsEndpoint != "" {
 		// Not cancelled with ctx: the socket must stay open after SIGTERM so
 		// the deleter's final flush can still send its BlockRemoved events.
@@ -62,6 +62,36 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	var workers sync.WaitGroup
+	// The health runner starts before the mount waits so an unavailable PVC at
+	// startup is reported instead of silently blocking before the publisher is
+	// created.
+	if publisher != nil {
+		startSupervisedWorker(runCtx, &workers, logger, "filesystem health", func(ctx context.Context) error {
+			return fshealth.NewRunner(
+				cfg.FSHealthPodIdentifier,
+				cfg.FSHealthPVCNamespace,
+				cfg.FSHealthPVCName,
+				cachePath,
+				publisher,
+				logger,
+				cfg.FSHealthProbeInterval,
+				cfg.FSHealthProbeTimeout,
+			).Run(ctx)
+		})
+	}
+
+	if err := waitForMount(runCtx, cfg.PVCMountPath, logger); err != nil {
+		cancel()
+		workers.Wait()
+		return err
+	}
+	if err := waitForCacheRoot(runCtx, cachePath, logger); err != nil {
+		cancel()
+		workers.Wait()
+		return err
+	}
+
 	fileQueue := make(chan string, cfg.FileQueueMaxSize)
 	// A nil folderQueue disables directory cleanup, including during dry runs.
 	// The crawler and deleter skip enqueueing when the queue is nil.
@@ -74,7 +104,6 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	pendingFilePaths := pending.NewPaths()
 	deletionLimiter := deleter.NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
 
-	var workers sync.WaitGroup
 	for workerID, moduloRange := range crawler.HexModuloRanges(cfg.NumCrawlerProcesses) {
 		workerID := workerID
 		moduloRange := moduloRange

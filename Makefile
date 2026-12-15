@@ -12,7 +12,7 @@ IMAGE_TAG ?= latest
 IMAGE := $(IMAGE_REGISTRY)/$(IMAGE_NAME):$(IMAGE_TAG)
 
 .DEFAULT_GOAL := help
-.PHONY: help test lint build image fmt fmt-check chart-lint chart-render kustomize-render verify
+.PHONY: help test lint build image fmt fmt-check chart-lint chart-render kustomize-render render-check verify
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk -F ':.*?## ' '{printf "  %-12s %s\n", $$1, $$2}'
@@ -50,4 +50,7 @@ chart-render: ## Render the Helm chart in both modes
 kustomize-render: ## Render the standalone Kustomize manifests
 	$(KUBECTL) kustomize $(MODULE_DIR)/deploy/kustomize/standalone >/dev/null
 
-verify: fmt-check test lint build chart-lint chart-render kustomize-render ## Run formatting, tests, lint, build, and deployment checks
+render-check: ## Check rendered FS health environment variables
+	HELM="$(HELM)" KUBECTL="$(KUBECTL)" bash hack/check-rendered-env.sh
+
+verify: fmt-check test lint build chart-lint chart-render kustomize-render render-check ## Run formatting, tests, lint, build, and deployment checks
