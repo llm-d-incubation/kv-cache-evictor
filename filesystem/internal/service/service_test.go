@@ -4,6 +4,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -14,8 +15,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	zmq4 "github.com/go-zeromq/zmq4"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/disk"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 func TestRunDirectoryCleanupRespectsDryRun(t *testing.T) {
@@ -89,6 +92,214 @@ func TestRunStopsWhenStorageEventPublisherCannotStart(t *testing.T) {
 	err := Run(context.Background(), &cfg, testLogger())
 	if err == nil || !strings.Contains(err.Error(), "storage event publisher unavailable") {
 		t.Fatalf("Run() = %v, want storage event publisher unavailable error", err)
+	}
+}
+
+func TestRunPublishesFilesystemHealthEvent(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, config.DefaultCacheDirectory)
+	if err := os.MkdirAll(cachePath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	endpoint := "inproc://pvc-evictor-service-fs-health-test"
+	cfg := config.Config{
+		PVCMountPath:            root,
+		CacheDirectory:          config.DefaultCacheDirectory,
+		CleanupThreshold:        config.DefaultCleanupThreshold,
+		TargetThreshold:         config.DefaultTargetThreshold,
+		NumCrawlerProcesses:     1,
+		LoggerInterval:          config.DefaultLoggerInterval,
+		FileQueueMaxSize:        config.DefaultFileQueueMaxSize,
+		FileQueueMinSize:        config.DefaultFileQueueMinSize,
+		DeletionBatchSize:       config.DefaultDeletionBatchSize,
+		FileAccessTimeThreshold: config.DefaultFileAccessTimeThreshold,
+		HexBucketLen:            config.DefaultHexBucketLen,
+		EnableDirCleanup:        false,
+		DirCleanupTTL:           config.DefaultDirCleanupTTL,
+		StorageEventsEndpoint:   endpoint,
+		FSHealthPodIdentifier:   config.DefaultFSHealthPodIdentifier,
+		FSHealthPVCNamespace:    "llm-d-cache",
+		FSHealthPVCName:         "kv-cache-pvc",
+		FSHealthProbeInterval:   10 * time.Millisecond,
+		FSHealthProbeTimeout:    time.Second,
+	}
+	assertValidHysteresis(t, &cfg)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, &cfg, testLogger()) }()
+
+	subscriber, err := dialEventSubscriber(ctx, endpoint, "kv@SHARED_STORAGE@_filesystem_health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = subscriber.Close() }()
+
+	messages := make(chan zmq4.Msg, 1)
+	receiveErrors := make(chan error, 1)
+	go func() {
+		message, err := subscriber.Recv()
+		if err != nil {
+			receiveErrors <- err
+			return
+		}
+		messages <- message
+	}()
+
+	select {
+	case message := <-messages:
+		assertFSHealthState(t, message, "functional", "llm-d-cache", "kv-cache-pvc")
+	case err := <-receiveErrors:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for filesystem health event")
+	}
+
+	cancel()
+	if err := <-done; err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run() = %v, want nil or context deadline", err)
+	}
+}
+
+func TestRunPublishesDegradedEventWhenMountIsMissingAtStartup(t *testing.T) {
+	mountPath := filepath.Join(t.TempDir(), "missing-mount")
+	endpoint := "inproc://pvc-evictor-service-fs-health-missing-mount-test"
+	cfg := newFSHealthStartupConfig(endpoint, mountPath, config.DefaultCacheDirectory)
+	assertValidHysteresis(t, &cfg)
+	assertStartupFSHealthEvent(t, &cfg, "degraded")
+}
+
+func TestRunPublishesDegradedEventWhenCacheRootIsMissingAtStartup(t *testing.T) {
+	mountPath := t.TempDir()
+	cacheDirectory := "missing-cache"
+	if _, err := os.Stat(filepath.Join(mountPath, cacheDirectory)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cache root stat error = %v, want os.ErrNotExist", err)
+	}
+
+	endpoint := "inproc://pvc-evictor-service-fs-health-missing-cache-root-test"
+	cfg := newFSHealthStartupConfig(endpoint, mountPath, cacheDirectory)
+	assertValidHysteresis(t, &cfg)
+	assertStartupFSHealthEvent(t, &cfg, "degraded")
+}
+
+func newFSHealthStartupConfig(endpoint, mountPath, cacheDirectory string) config.Config {
+	return config.Config{
+		PVCMountPath:            mountPath,
+		CacheDirectory:          cacheDirectory,
+		CleanupThreshold:        config.DefaultCleanupThreshold,
+		TargetThreshold:         config.DefaultTargetThreshold,
+		NumCrawlerProcesses:     1,
+		LoggerInterval:          config.DefaultLoggerInterval,
+		FileQueueMaxSize:        config.DefaultFileQueueMaxSize,
+		FileQueueMinSize:        config.DefaultFileQueueMinSize,
+		DeletionBatchSize:       config.DefaultDeletionBatchSize,
+		FileAccessTimeThreshold: config.DefaultFileAccessTimeThreshold,
+		HexBucketLen:            config.DefaultHexBucketLen,
+		EnableDirCleanup:        false,
+		DirCleanupTTL:           config.DefaultDirCleanupTTL,
+		StorageEventsEndpoint:   endpoint,
+		FSHealthPodIdentifier:   config.DefaultFSHealthPodIdentifier,
+		FSHealthPVCNamespace:    "llm-d-cache",
+		FSHealthPVCName:         "kv-cache-pvc",
+		FSHealthProbeInterval:   10 * time.Millisecond,
+		FSHealthProbeTimeout:    time.Second,
+	}
+}
+
+func assertStartupFSHealthEvent(t *testing.T, cfg *config.Config, wantState string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg, testLogger()) }()
+
+	subscriber, err := dialEventSubscriber(ctx, cfg.StorageEventsEndpoint, "kv@SHARED_STORAGE@_filesystem_health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = subscriber.Close() }()
+
+	messages := make(chan zmq4.Msg, 1)
+	receiveErrors := make(chan error, 1)
+	go func() {
+		message, err := subscriber.Recv()
+		if err != nil {
+			receiveErrors <- err
+			return
+		}
+		messages <- message
+	}()
+
+	select {
+	case message := <-messages:
+		assertFSHealthState(t, message, wantState, "llm-d-cache", "kv-cache-pvc")
+	case err := <-receiveErrors:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for startup filesystem health event")
+	}
+
+	cancel()
+	if err := <-done; err != nil &&
+		!errors.Is(err, context.Canceled) &&
+		!errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Run() = %v, want nil or context cancellation", err)
+	}
+}
+
+func dialEventSubscriber(ctx context.Context, endpoint, topic string) (zmq4.Socket, error) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		subscriber := zmq4.NewSub(ctx, zmq4.WithDialerMaxRetries(0))
+		if err := subscriber.SetOption(zmq4.OptionSubscribe, topic); err != nil {
+			_ = subscriber.Close()
+			return nil, err
+		}
+		if err := subscriber.Dial(endpoint); err == nil {
+			return subscriber, nil
+		}
+		_ = subscriber.Close()
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("event publisher did not become ready at %q", endpoint)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func assertFSHealthState(
+	t *testing.T, message zmq4.Msg, wantState, wantNamespace, wantPVCName string,
+) {
+	t.Helper()
+	if topic := string(message.Frames[0]); topic != "kv@SHARED_STORAGE@_filesystem_health" {
+		t.Fatalf("topic = %q", topic)
+	}
+
+	var batch []any
+	if err := msgpack.Unmarshal(message.Frames[2], &batch); err != nil {
+		t.Fatal(err)
+	}
+	rawEvents, ok := batch[1].([]any)
+	if !ok || len(rawEvents) != 1 {
+		t.Fatalf("events = %#v, want one event", batch[1])
+	}
+	event, ok := rawEvents[0].([]any)
+	if !ok || len(event) != 5 {
+		t.Fatalf("event = %#v, want five fields", rawEvents[0])
+	}
+	if state, ok := event[3].(string); !ok || state != wantState {
+		t.Fatalf("state = %#v, want %q", event[3], wantState)
+	}
+	identity, ok := event[4].(map[string]any)
+	if !ok ||
+		identity["pvc_namespace"] != wantNamespace ||
+		identity["pvc_name"] != wantPVCName {
+		t.Fatalf(
+			"PVC identity = %#v, want namespace %q and PVC %q",
+			event[4], wantNamespace, wantPVCName,
+		)
 	}
 }
 

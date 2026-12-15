@@ -12,11 +12,19 @@ import (
 )
 
 const (
-	sendHighWaterMark = 100000
+	fsHealthModelName   = "_filesystem_health"
+	fsHealthStorageType = "filesystem"
+	fsHealthDeviceTier  = "shared_storage"
+	sendHighWaterMark   = 100000
 
 	// closeDrainDelay is how long Close lets a recent event leave the queue.
 	closeDrainDelay = 500 * time.Millisecond
 )
+
+type pvcIdentity struct {
+	PVCNamespace string `msgpack:"pvc_namespace"`
+	PVCName      string `msgpack:"pvc_name"`
+}
 
 type Publisher struct {
 	socket      zmq4.Socket
@@ -61,6 +69,46 @@ func (p *Publisher) PublishBlocksRemoved(ctx context.Context, blockHashes []uint
 	sequence := make([]byte, binary.Size(uint64(0)))
 	binary.BigEndian.PutUint64(sequence, p.sequence)
 	topic := "kv@SHARED_STORAGE@" + modelName
+
+	err = p.socket.Send(zmq4.NewMsgFrom([]byte(topic), sequence, payload))
+	p.lastPublish = time.Now()
+	return err
+}
+
+func (p *Publisher) PublishFSHealth(
+	ctx context.Context, podIdentifier, state, pvcNamespace, pvcName string,
+) error {
+	if podIdentifier == "" || state == "" {
+		return nil
+	}
+
+	event, err := msgpack.Marshal([]any{
+		"FSHealth",
+		fsHealthStorageType,
+		fsHealthDeviceTier,
+		state,
+		pvcIdentity{
+			PVCNamespace: pvcNamespace,
+			PVCName:      pvcName,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("encode FSHealth event: %w", err)
+	}
+	payload, err := msgpack.Marshal([]any{float64(time.Now().UnixNano()) / 1e9, []msgpack.RawMessage{event}, nil})
+	if err != nil {
+		return fmt.Errorf("encode FSHealth batch: %w", err)
+	}
+
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.socket == nil {
+		return nil
+	}
+	p.sequence++
+	sequence := make([]byte, binary.Size(uint64(0)))
+	binary.BigEndian.PutUint64(sequence, p.sequence)
+	topic := "kv@" + podIdentifier + "@" + fsHealthModelName
 
 	err = p.socket.Send(zmq4.NewMsgFrom([]byte(topic), sequence, payload))
 	p.lastPublish = time.Now()
