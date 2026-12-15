@@ -46,8 +46,9 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		// then shuts the socket down.
 		created, err := events.NewPublisher(context.WithoutCancel(ctx), cfg.StorageEventsEndpoint)
 		if err != nil {
-			logger.Warn("Storage event publisher unavailable; keeping eligible .bin files on disk",
+			logger.Error("Storage event publisher unavailable; stopping evictor",
 				slog.String("endpoint", cfg.StorageEventsEndpoint), slog.Any("error", err))
+			return fmt.Errorf("storage event publisher unavailable for endpoint %q: %w", cfg.StorageEventsEndpoint, err)
 		} else {
 			publisher = created
 			defer func() {

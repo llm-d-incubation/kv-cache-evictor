@@ -147,8 +147,8 @@ The topic is `kv@SHARED_STORAGE@<model-name>`. The model name is read from the m
 If that metadata cannot be read after retries, the service skips that model's `.bin` files until the metadata is readable.
 It reads that model's `config.json` again after 30 seconds when another block from that model is a deletion candidate.
 Events for other models are not affected.
-If the publisher cannot start, the service keeps eligible `.bin` files on disk;
-empty-directory and temporary-file cleanup can continue.
+If the publisher cannot start, the service stops so the Pod can restart and retry it.
+Eligible `.bin` files stay on disk until the publisher starts.
 
 ZMQ `tcp://` event publishing is not encrypted or authenticated. It is disabled by default.
 In standalone mode, set `events.networkPolicy.enabled` and list the subscriber pods in `events.networkPolicy.from`.

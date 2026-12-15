@@ -205,6 +205,11 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 				modelName, modelNameOK = d.modelNameWithRetry(ctx, path, logger)
 			}
 			if !blockHashOK || !modelNameOK {
+				logger.Debug("Skipping cache file because storage event metadata is unavailable",
+					slog.String("cacheFile", path),
+					slog.Bool("blockHashValid", blockHashOK),
+					slog.Bool("modelNameValid", modelNameOK),
+				)
 				continue
 			}
 		}

@@ -255,6 +255,12 @@ func processRankDir(
 			return isRankDir
 		}
 
+		// A legacy model root can itself end in _r<rank>. Its rank_ directory
+		// identifies it, so let WalkDir descend into the recursive layout.
+		if firstEntry.IsDir() && blockpath.IsLegacyRankDir(firstEntry.Name()) {
+			return false
+		}
+
 		// Recursive layouts can use a 2-4 character first-level hex bucket.
 		if firstEntry.IsDir() && isHexBucketName(firstEntry.Name(), 2, 4) {
 			isRankDir = true

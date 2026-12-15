@@ -75,6 +75,23 @@ func TestRunDirectoryCleanupRespectsDryRun(t *testing.T) {
 	}
 }
 
+func TestRunStopsWhenStorageEventPublisherCannotStart(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "cache"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{
+		PVCMountPath:          root,
+		CacheDirectory:        "cache",
+		StorageEventsEndpoint: "unsupported-transport://publisher",
+	}
+	err := Run(context.Background(), &cfg, testLogger())
+	if err == nil || !strings.Contains(err.Error(), "storage event publisher unavailable") {
+		t.Fatalf("Run() = %v, want storage event publisher unavailable error", err)
+	}
+}
+
 func TestWaitForMountReady(t *testing.T) {
 	path := t.TempDir()
 
