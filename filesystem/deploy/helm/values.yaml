@@ -115,6 +115,11 @@ events:
   # time is reported as degraded.
   fsHealthProbeTimeoutSeconds: 5.0
 
+  # FS_HEALTH_RESET_TIMEOUT_SECONDS. Maximum time the evictor waits for the
+  # filesystem cache cleanup. The evictor internal workers remain stopped
+  # while cleanup is running.
+  fsHealthResetTimeoutSeconds: 300.0
+
   service:
     # Creates a Service and containerPort for the event endpoint in standalone
     # mode. Set endpoint to a matching tcp://...:<port> value. In sidecar

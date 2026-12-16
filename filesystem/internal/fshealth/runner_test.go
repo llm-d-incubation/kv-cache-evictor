@@ -147,6 +147,73 @@ func TestRunRequiresThreeConsecutiveSuccessesAfterDegraded(t *testing.T) {
 	<-done
 }
 
+func TestRunPausesOnDegradedAndStartsCleanupAfterFunctional(t *testing.T) {
+	results := []error{errors.New("write failed"), nil, nil, nil}
+	var calls atomic.Int32
+	var degradedCalls atomic.Int32
+	var cleanupCalls atomic.Int32
+	cleanupStarted := make(chan struct{}, 1)
+	publisher := &recordingPublisher{}
+	runner := &Runner{
+		podIdentifier: "SHARED_STORAGE",
+		probe: func() error {
+			index := int(calls.Add(1) - 1)
+			if index >= len(results) {
+				return nil
+			}
+			return results[index]
+		},
+		publisher: publisher,
+		logger:    testLogger(),
+		interval:  5 * time.Millisecond,
+		timeout:   time.Second,
+		degradedHandler: func() {
+			degradedCalls.Add(1)
+		},
+		recoveryCleanup: func(context.Context) {
+			cleanupCalls.Add(1)
+			states := publisher.states()
+			if len(states) == 0 || states[len(states)-1] != stateFunctional {
+				t.Errorf("cleanup started before functional event: %v", states)
+			}
+			cleanupStarted <- struct{}{}
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		if err := runner.Run(ctx); err != nil {
+			t.Errorf("Run() = %v, want nil", err)
+		}
+		close(done)
+	}()
+
+	select {
+	case <-cleanupStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("cleanup did not start after functional event")
+	}
+	if degradedCalls.Load() != 1 {
+		t.Fatalf("degraded handler calls = %d, want 1", degradedCalls.Load())
+	}
+	if cleanupCalls.Load() != 1 {
+		t.Fatalf("cleanup calls = %d, want 1", cleanupCalls.Load())
+	}
+	states := publisher.states()
+	want := []string{stateDegraded, stateRecovering, stateRecovering, stateFunctional}
+	if len(states) < len(want) {
+		t.Fatalf("states = %v, want at least %v", states, want)
+	}
+	for i, state := range want {
+		if states[i] != state {
+			t.Fatalf("state %d = %q, want %q; all states: %v", i, states[i], state, states)
+		}
+	}
+	cancel()
+	<-done
+}
+
 func TestRunStopsOnContextCancellation(t *testing.T) {
 	publisher := &recordingPublisher{}
 	runner := &Runner{

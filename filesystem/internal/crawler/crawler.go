@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/blockpath"
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/cacheusers"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/deleter"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/filemeta"
@@ -88,7 +89,12 @@ func Run(
 	pendingPaths *pending.Paths,
 	logger *slog.Logger,
 	deletionLimiter *deleter.DeletionLimiter,
+	cacheGates ...*cacheusers.Gate,
 ) error {
+	var cacheGate *cacheusers.Gate
+	if len(cacheGates) > 0 {
+		cacheGate = cacheGates[0]
+	}
 	cachePath := filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory)
 	stats := Stats{}
 	tmpCleaner := tmpfiles.NewTemporaryFileCleaner(cfg, cachePath, folderQueue, logger, moduloRange[0] == 0, deletionLimiter)
@@ -98,20 +104,17 @@ func Run(
 
 	for {
 		queuedBeforeSweep := stats.Queued
-		err := scan(
-			ctx,
-			cfg,
-			cachePath,
-			moduloRange,
-			deletionActive,
-			fileQueue,
-			folderQueue,
-			pendingPaths,
-			&stats,
-			logger,
-			tmpCleaner,
+		err := scanWithCacheGate(
+			ctx, cacheGate, cfg, cachePath, moduloRange, deletionActive,
+			fileQueue, folderQueue, pendingPaths, &stats, logger, tmpCleaner,
 		)
-		tmpStats := tmpCleaner.Tick(ctx, false)
+		var tmpStats tmpfiles.Stats
+		if cacheGate == nil {
+			tmpStats = tmpCleaner.Tick(ctx, false)
+		} else if err := cacheGate.TryEnter(ctx); err == nil {
+			tmpStats = tmpCleaner.Tick(ctx, false)
+			cacheGate.Leave()
+		}
 		stats.TmpFilesDeleted = tmpStats.Deleted
 		stats.TmpFilesSkipped = tmpStats.SkippedRecent
 		stats.TmpFileErrors = tmpStats.Errors
@@ -157,6 +160,32 @@ func Run(
 		case <-time.After(rescanDelay):
 		}
 	}
+}
+
+func scanWithCacheGate(
+	ctx context.Context,
+	cacheGate *cacheusers.Gate,
+	cfg *config.Config,
+	cachePath string,
+	moduloRange [2]uint64,
+	deletionActive *atomic.Bool,
+	fileQueue chan<- string,
+	folderQueue chan<- string,
+	pendingPaths *pending.Paths,
+	stats *Stats,
+	logger *slog.Logger,
+	tmpCleaner *tmpfiles.TemporaryFileCleaner,
+) (err error) {
+	if cacheGate == nil {
+		return scan(ctx, cfg, cachePath, moduloRange, deletionActive, fileQueue, folderQueue,
+			pendingPaths, stats, logger, tmpCleaner)
+	}
+	if err := cacheGate.Enter(ctx); err != nil {
+		return err
+	}
+	defer cacheGate.Leave()
+	return scan(ctx, cfg, cachePath, moduloRange, deletionActive, fileQueue, folderQueue,
+		pendingPaths, stats, logger, tmpCleaner)
 }
 
 func logScanError(logger *slog.Logger, err error, cachePath string, moduloRange [2]uint64, missingLogged bool) bool {

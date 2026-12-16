@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/blockpath"
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/cacheusers"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/filemeta"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
@@ -46,8 +47,13 @@ type Deleter struct {
 	modelNameMisses sync.Map
 	limiter         *DeletionLimiter
 	pendingPaths    *pending.Paths
+	cacheGate       *cacheusers.Gate
 	filesDeleted    atomic.Uint64
 	bytesFreed      atomic.Int64
+}
+
+func (d *Deleter) SetCacheGate(cacheGate *cacheusers.Gate) {
+	d.cacheGate = cacheGate
 }
 
 func New(cfg *config.Config, publisher EventPublisher, pendingPaths *pending.Paths) *Deleter {
@@ -155,6 +161,12 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 		return
 	}
 	defer d.releasePaths(batch)
+	if d.cacheGate != nil {
+		if err := d.cacheGate.TryEnter(ctx); err != nil {
+			return
+		}
+		defer d.cacheGate.Leave()
+	}
 
 	if d.cfg.DryRun {
 		d.filesDeleted.Add(uint64(len(batch)))

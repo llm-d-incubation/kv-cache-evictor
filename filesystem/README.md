@@ -110,6 +110,7 @@ Files whose access time is newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are p
 | `FS_HEALTH_PVC_NAME` | `--fs-health-pvc-name` | empty | Name of the cache PVC |
 | `FS_HEALTH_PROBE_INTERVAL_SECONDS` | `--fs-health-probe-interval-seconds` | `30.0` | How often the current filesystem health state is published |
 | `FS_HEALTH_PROBE_TIMEOUT_SECONDS` | `--fs-health-probe-timeout-seconds` | `5.0` | Probe timeout before filesystem health is reported as degraded |
+| `FS_HEALTH_RESET_TIMEOUT_SECONDS` | `--fs-health-reset-timeout-seconds` | `300.0` | Maximum wait for filesystem cache cleanup |
 
 `TARGET_THRESHOLD` must be lower than `CLEANUP_THRESHOLD`. The cache directory must be a relative path below `PVC_MOUNT_PATH`.
 `CLEANUP_THRESHOLD` and `TARGET_THRESHOLD` are percentages of the mounted filesystem’s usable capacity, not of `PVC.spec.resources.requests.storage`.
@@ -176,12 +177,17 @@ The event body is:
 ]
 ```
 
-`state` is `functional`, `degraded`, or `recovering`. A probe writes, syncs,
-reads, and removes a temporary file. If the probe does not finish within
-`FS_HEALTH_PROBE_TIMEOUT_SECONDS`, the evictor publishes `degraded` immediately
-and repeats it while the blocked probe remains outstanding. After a degraded
-state, the first two successful probes publish `recovering`; the third
-consecutive successful probe publishes `functional`.
+`state` is `functional`, `degraded`, or `recovering`. A probe
+writes, syncs, reads, and removes a temporary file. If the probe does not
+finish within `FS_HEALTH_PROBE_TIMEOUT_SECONDS`, the evictor publishes
+`degraded` immediately and repeats it while the blocked probe remains
+outstanding. After a degraded state, the first two successful probes publish
+`recovering`; the third successful probe publishes `functional` and starts
+filesystem cache cleanup at the same time. The crawler, deleter, folder
+cleaner, and activator stop when the filesystem becomes degraded and remain
+stopped during and after cleanup. If cleanup does not finish within
+`FS_HEALTH_RESET_TIMEOUT_SECONDS`, it remains a local cleanup failure; the
+filesystem health event is not changed.
 The health runner starts before the mount and cache-root waits, so an
 unavailable cache at startup is also reported as `degraded`.
 

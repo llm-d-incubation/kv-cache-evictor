@@ -171,6 +171,7 @@ func TestValidate(t *testing.T) {
 		FSHealthPodIdentifier:     DefaultFSHealthPodIdentifier,
 		FSHealthProbeInterval:     DefaultFSHealthProbeInterval,
 		FSHealthProbeTimeout:      DefaultFSHealthProbeTimeout,
+		FSHealthResetTimeout:      DefaultFSHealthResetTimeout,
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid configuration was rejected: %v", err)
@@ -205,6 +206,7 @@ func validBaseConfig() Config {
 		FSHealthPodIdentifier:   DefaultFSHealthPodIdentifier,
 		FSHealthProbeInterval:   DefaultFSHealthProbeInterval,
 		FSHealthProbeTimeout:    DefaultFSHealthProbeTimeout,
+		FSHealthResetTimeout:    DefaultFSHealthResetTimeout,
 	}
 }
 
@@ -275,6 +277,7 @@ func TestTmpCleanupDefaultsOff(t *testing.T) {
 func TestFSHealthDefaultsAndSettings(t *testing.T) {
 	t.Setenv("FS_HEALTH_PROBE_INTERVAL_SECONDS", "")
 	t.Setenv("FS_HEALTH_PROBE_TIMEOUT_SECONDS", "")
+	t.Setenv("FS_HEALTH_RESET_TIMEOUT_SECONDS", "")
 	t.Setenv("FS_HEALTH_PVC_NAMESPACE", "")
 	t.Setenv("FS_HEALTH_PVC_NAME", "")
 
@@ -284,14 +287,16 @@ func TestFSHealthDefaultsAndSettings(t *testing.T) {
 	}
 	if cfg.FSHealthProbeInterval != DefaultFSHealthProbeInterval ||
 		cfg.FSHealthProbeTimeout != DefaultFSHealthProbeTimeout ||
+		cfg.FSHealthResetTimeout != DefaultFSHealthResetTimeout ||
 		cfg.FSHealthPodIdentifier != DefaultFSHealthPodIdentifier ||
 		cfg.FSHealthPVCNamespace != "" ||
 		cfg.FSHealthPVCName != "" {
 		t.Fatalf(
-			"filesystem health defaults = %v/%v/%q/%q/%q, want %v/%v/%q/empty/empty",
-			cfg.FSHealthProbeInterval, cfg.FSHealthProbeTimeout, cfg.FSHealthPodIdentifier,
-			cfg.FSHealthPVCNamespace, cfg.FSHealthPVCName,
-			DefaultFSHealthProbeInterval, DefaultFSHealthProbeTimeout, DefaultFSHealthPodIdentifier,
+			"filesystem health defaults = %v/%v/%v/%q/%q/%q, want %v/%v/%v/%q/empty/empty",
+			cfg.FSHealthProbeInterval, cfg.FSHealthProbeTimeout, cfg.FSHealthResetTimeout,
+			cfg.FSHealthPodIdentifier, cfg.FSHealthPVCNamespace, cfg.FSHealthPVCName,
+			DefaultFSHealthProbeInterval, DefaultFSHealthProbeTimeout, DefaultFSHealthResetTimeout,
+			DefaultFSHealthPodIdentifier,
 		)
 	}
 
@@ -315,6 +320,7 @@ func TestFSHealthDefaultsAndSettings(t *testing.T) {
 	cfg, err = FromEnvAndFlags([]string{
 		"--fs-health-probe-interval-seconds", "2",
 		"--fs-health-probe-timeout-seconds", "1",
+		"--fs-health-reset-timeout-seconds", "3",
 		"--fs-health-pvc-namespace", "flag-namespace",
 		"--fs-health-pvc-name", "flag-pvc",
 	})
@@ -326,6 +332,9 @@ func TestFSHealthDefaultsAndSettings(t *testing.T) {
 			"filesystem health flag settings = %v/%v, want 2s/1s",
 			cfg.FSHealthProbeInterval, cfg.FSHealthProbeTimeout,
 		)
+	}
+	if cfg.FSHealthResetTimeout != 3*time.Second {
+		t.Fatalf("filesystem reset timeout = %v, want 3s", cfg.FSHealthResetTimeout)
 	}
 	if cfg.FSHealthPVCNamespace != "flag-namespace" || cfg.FSHealthPVCName != "flag-pvc" {
 		t.Fatalf(
@@ -390,6 +399,17 @@ func TestFromEnvRejectsNonFiniteFSHealthTiming(t *testing.T) {
 			t.Setenv("FS_HEALTH_PROBE_TIMEOUT_SECONDS", test.timeout)
 			if _, err := FromEnv(); err == nil {
 				t.Fatal("expected an error for non-finite filesystem health timing")
+			}
+		})
+	}
+}
+
+func TestFromEnvRejectsNonFiniteFSHealthResetTimeout(t *testing.T) {
+	for _, value := range []string{"NaN", "Inf"} {
+		t.Run(value, func(t *testing.T) {
+			t.Setenv("FS_HEALTH_RESET_TIMEOUT_SECONDS", value)
+			if _, err := FromEnv(); err == nil {
+				t.Fatal("expected an error for non-finite filesystem reset timeout")
 			}
 		})
 	}

@@ -7,9 +7,21 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/cacheusers"
 )
 
-func Run(ctx context.Context, cachePath string, folderQueue <-chan string, logger *slog.Logger) error {
+func Run(
+	ctx context.Context,
+	cachePath string,
+	folderQueue <-chan string,
+	logger *slog.Logger,
+	cacheGates ...*cacheusers.Gate,
+) error {
+	var cacheGate *cacheusers.Gate
+	if len(cacheGates) > 0 {
+		cacheGate = cacheGates[0]
+	}
 	var foldersPurged uint64
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -20,7 +32,15 @@ func Run(ctx context.Context, cachePath string, folderQueue <-chan string, logge
 			logger.Info("Folder cleaner stopped", slog.Uint64("foldersPurged", foldersPurged))
 			return nil
 		case path := <-folderQueue:
+			if cacheGate != nil {
+				if err := cacheGate.TryEnter(ctx); err != nil {
+					continue
+				}
+			}
 			foldersPurged += removeEmptyParents(path, cachePath, logger)
+			if cacheGate != nil {
+				cacheGate.Leave()
+			}
 		case <-ticker.C:
 			logger.Info("Folder cleaner status", slog.Uint64("foldersPurged", foldersPurged))
 		}

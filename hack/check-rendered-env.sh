@@ -26,6 +26,7 @@ health_args=(
 	--set-string events.fsHealthPVCName=kv-cache-pvc
 	--set events.fsHealthProbeIntervalSeconds=15
 	--set events.fsHealthProbeTimeoutSeconds=2
+	--set events.fsHealthResetTimeoutSeconds=45
 )
 
 helm_expected=(
@@ -34,6 +35,7 @@ helm_expected=(
 	'FS_HEALTH_PVC_NAME: "kv-cache-pvc"'
 	'FS_HEALTH_PROBE_INTERVAL_SECONDS: "15"'
 	'FS_HEALTH_PROBE_TIMEOUT_SECONDS: "2"'
+	'FS_HEALTH_RESET_TIMEOUT_SECONDS: "45"'
 )
 
 standalone_rendered="$(
@@ -57,6 +59,7 @@ kustomize_expected=(
 	'FS_HEALTH_PVC_NAME: ""'
 	'FS_HEALTH_PROBE_INTERVAL_SECONDS: "30.0"'
 	'FS_HEALTH_PROBE_TIMEOUT_SECONDS: "5.0"'
+	'FS_HEALTH_RESET_TIMEOUT_SECONDS: "300.0"'
 )
 
 kustomize_rendered="$("$KUBECTL_BIN" kustomize "$KUSTOMIZE_DIR")"

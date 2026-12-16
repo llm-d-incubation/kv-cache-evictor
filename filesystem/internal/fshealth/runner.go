@@ -43,6 +43,8 @@ type Runner struct {
 	logger                   *slog.Logger
 	interval                 time.Duration
 	timeout                  time.Duration
+	degradedHandler          func()
+	recoveryCleanup          func(context.Context)
 	degraded                 bool
 	consecutiveHealthyProbes int
 }
@@ -69,6 +71,19 @@ func NewRunner(
 		interval:      interval,
 		timeout:       timeout,
 	}
+}
+
+// SetDegradedHandler installs the action that pauses local cache users when
+// the filesystem becomes degraded.
+func (r *Runner) SetDegradedHandler(handler func()) {
+	r.degradedHandler = handler
+}
+
+// SetRecoveryCleanup installs the action that starts cleanup after the
+// filesystem has recovered. Cleanup runs independently of the functional
+// health event.
+func (r *Runner) SetRecoveryCleanup(cleanup func(context.Context)) {
+	r.recoveryCleanup = cleanup
 }
 
 func (r *Runner) Run(ctx context.Context) error {
@@ -98,7 +113,7 @@ func (r *Runner) probeOnce(ctx context.Context) {
 	case <-ctx.Done():
 		return
 	case <-timeout.C:
-		r.degraded = true
+		r.markDegraded()
 		r.consecutiveHealthyProbes = 0
 		r.publish(ctx, stateDegraded)
 	}
@@ -113,7 +128,7 @@ func (r *Runner) probeOnce(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-heartbeat.C:
-			r.degraded = true
+			r.markDegraded()
 			r.consecutiveHealthyProbes = 0
 			r.publish(ctx, stateDegraded)
 		}
@@ -122,12 +137,13 @@ func (r *Runner) probeOnce(ctx context.Context) {
 
 func (r *Runner) publishResult(ctx context.Context, err error) {
 	if err != nil {
-		r.degraded = true
+		r.markDegraded()
 		r.consecutiveHealthyProbes = 0
 		r.logger.Warn("Filesystem health probe failed", slog.Any("error", err))
 		r.publish(ctx, stateDegraded)
 		return
 	}
+	recovered := false
 	if r.degraded {
 		r.consecutiveHealthyProbes++
 		if r.consecutiveHealthyProbes < recoverySuccessThreshold {
@@ -136,8 +152,22 @@ func (r *Runner) publishResult(ctx context.Context, err error) {
 		}
 		r.degraded = false
 		r.consecutiveHealthyProbes = 0
+		recovered = true
 	}
 	r.publish(ctx, stateFunctional)
+	if recovered && r.recoveryCleanup != nil {
+		r.recoveryCleanup(ctx)
+	}
+}
+
+func (r *Runner) markDegraded() {
+	if r.degraded {
+		return
+	}
+	r.degraded = true
+	if r.degradedHandler != nil {
+		r.degradedHandler()
+	}
 }
 
 func (r *Runner) publish(ctx context.Context, state string) {
