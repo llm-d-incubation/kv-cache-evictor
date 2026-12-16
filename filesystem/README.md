@@ -69,7 +69,7 @@ Files whose access time is newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are p
 | `ENABLE_TMP_CLEANUP` | `--enable-tmp-cleanup` | `false` | Remove stale `<block-hash>.bin_<random-or-uuid>.tmp`, `.o_direct_probe_<random>.tmp`, `.xattr_probe_<random>.tmp`, and `.gds_probe_<uuid>.tmp` files |
 | `TMP_FILE_MIN_AGE_MINUTES` | `--tmp-file-min-age-minutes` | `1440.0` | Minimum temporary-file mtime age; 1440 minutes is 24 hours, and decimal minutes are allowed |
 | `LOG_FILE_PATH` | `--log-file-path` | empty | Additional append-only log file |
-| `STORAGE_EVENTS_ENDPOINT` | `--storage-events-endpoint` | empty | ZMQ endpoint for `BlockRemoved` events |
+| `STORAGE_EVENTS_ENDPOINT` | `--storage-events-endpoint` | `tcp://*:5570` | ZMQ endpoint for `BlockRemoved` events; empty disables publishing |
 
 `TARGET_THRESHOLD` must be lower than `CLEANUP_THRESHOLD`. The cache directory must be a relative path below `PVC_MOUNT_PATH`.
 `CLEANUP_THRESHOLD` and `TARGET_THRESHOLD` are percentages of the mounted filesystem’s usable capacity, not of `PVC.spec.resources.requests.storage`.
@@ -97,13 +97,18 @@ Probe files are handled by one crawler to avoid races.
 
 ## Storage events
 
-When `STORAGE_EVENTS_ENDPOINT` is set, the service opens a ZMQ PUB socket and publishes events after successful deletions.
-The topic is `kv@SHARED_STORAGE@<model-name>`. The model name is read from the model's `config.json` file.
-If that metadata cannot be read after retries, the service continues deleting files and skips the events of that model only.
-It reads that model's `config.json` again every 30 seconds and resumes its events once the file is readable. Events for other models are not affected.
+By default, the service opens a ZMQ PUB socket at `tcp://*:5570` and publishes events after successful deletions.
+Set `STORAGE_EVENTS_ENDPOINT` to an empty value for disk-cleanup-only mode only.
+In that mode, cold `.bin` deletion does not require a model's `config.json` and does not publish `BlockRemoved` events.
+The topic is `kv@SHARED_STORAGE@<model-name>`.
+The model name is read from the model's `config.json` file. If that metadata cannot be read after retries, the service keeps that model's
+`.bin` files on disk until the metadata is readable.
+It reads that model's `config.json` again after 30 seconds when another block from that model is a deletion candidate.
+Events for other models are not affected.
+If the publisher cannot start, the service stops so the Pod can restart and retry it. Eligible `.bin` files stay on disk until the publisher starts.
 
-ZMQ `tcp://` event publishing is not encrypted or authenticated. It is disabled
-by default. In standalone mode, set `events.networkPolicy.enabled` and list the
+ZMQ `tcp://` event publishing is not encrypted or authenticated. In standalone
+mode, set `events.networkPolicy.enabled` and list the
 subscriber pods in `events.networkPolicy.from`. Kubernetes combines the ingress
 allowed by every NetworkPolicy that selects the evictor Pod, so check all
 matching policies. A NetworkPolicy does not encrypt traffic; use service-mesh

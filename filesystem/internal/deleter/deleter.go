@@ -180,11 +180,6 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 	var bytesFreed int64
 
 	for _, path := range batch {
-		// On shutdown, stop deleting but still report the files already
-		// deleted in this batch below. Otherwise their BlockRemoved events are lost.
-		if err := d.limiter.acquire(ctx); err != nil {
-			break
-		}
 		info, err := filemeta.Stat(path)
 		if err != nil {
 			if !os.IsNotExist(err) {
@@ -195,23 +190,41 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 		if time.Since(info.AccessTime) < d.cfg.FileAccessTimeThreshold {
 			continue
 		}
-		parent := ""
-		if folderQueue != nil {
-			parent = filepath.Dir(path)
-			if _, seen := parentModTimes[parent]; !seen && d.cfg.DirCleanupTTL > 0 {
-				parentModTimes[parent] = filemeta.DirModTime(parent)
-			}
-		}
 		var (
 			blockHash   uint64
 			blockHashOK bool
 			modelName   string
 			modelNameOK bool
 		)
-		if d.publisher != nil {
+		if d.storageEventsRequired() {
+			if d.publisher == nil {
+				continue
+			}
 			blockHash, blockHashOK = blockHashFromPath(path)
 			if blockHashOK {
 				modelName, modelNameOK = d.modelNameWithRetry(ctx, path, logger)
+			}
+			if !blockHashOK || !modelNameOK {
+				logger.Debug("Skipping cache file because storage event metadata is unavailable",
+					slog.String("cacheFile", path),
+					slog.Bool("blockHashValid", blockHashOK),
+					slog.Bool("modelNameValid", modelNameOK),
+				)
+				continue
+			}
+		}
+
+		// On shutdown, stop deleting but still report the files already
+		// deleted in this batch below. Otherwise their BlockRemoved events are lost.
+		if err := d.limiter.acquire(ctx); err != nil {
+			break
+		}
+
+		parent := ""
+		if folderQueue != nil {
+			parent = filepath.Dir(path)
+			if _, seen := parentModTimes[parent]; !seen && d.cfg.DirCleanupTTL > 0 {
+				parentModTimes[parent] = filemeta.DirModTime(parent)
 			}
 		}
 
@@ -352,6 +365,10 @@ func (d *Deleter) releasePaths(paths []string) {
 	for _, path := range paths {
 		d.pendingPaths.Remove(path)
 	}
+}
+
+func (d *Deleter) storageEventsRequired() bool {
+	return d.publisher != nil || (d.cfg != nil && d.cfg.StorageEventsEndpoint != "")
 }
 
 // DeletionLimiter applies one deletion rate across all users that share it.
