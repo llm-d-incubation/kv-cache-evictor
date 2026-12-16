@@ -179,6 +179,7 @@ events:
   fsHealthPVCName: kv-cache-pvc
   fsHealthProbeIntervalSeconds: 30
   fsHealthProbeTimeoutSeconds: 5
+  fsHealthResetTimeoutSeconds: 300
   service:
     enabled: true
     port: 5570

@@ -57,6 +57,7 @@ FS_HEALTH_PVC_NAMESPACE: {{ .Values.events.fsHealthPVCNamespace | quote }}
 FS_HEALTH_PVC_NAME: {{ .Values.events.fsHealthPVCName | quote }}
 FS_HEALTH_PROBE_INTERVAL_SECONDS: {{ .Values.events.fsHealthProbeIntervalSeconds | quote }}
 FS_HEALTH_PROBE_TIMEOUT_SECONDS: {{ .Values.events.fsHealthProbeTimeoutSeconds | quote }}
+FS_HEALTH_RESET_TIMEOUT_SECONDS: {{ .Values.events.fsHealthResetTimeoutSeconds | quote }}
 {{- end -}}
 
 {{- define "kv-cache-evictor.configChecksum" -}}
