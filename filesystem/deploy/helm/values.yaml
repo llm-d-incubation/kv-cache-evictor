@@ -90,10 +90,9 @@ settings:
 
 # ZMQ BlockRemoved event publishing.
 events:
-  # STORAGE_EVENTS_ENDPOINT. Empty disables event publishing. For network
-  # publishing inside Kubernetes, use a ZMQ TCP endpoint such as
-  # tcp://*:5570. ZMQ TCP is not encrypted or authenticated.
-  endpoint: ""
+  # STORAGE_EVENTS_ENDPOINT. The default publishes on TCP port 5570. Set this to an empty value to disable event publishing.
+  # ZMQ TCP is not encrypted or authenticated.
+  endpoint: "tcp://*:5570"
 
   service:
     # Creates a Service and containerPort for the event endpoint in standalone

@@ -30,7 +30,7 @@ const (
 	DefaultDirCleanupTTL             = 120 * time.Second
 	DefaultEnableTmpCleanup          = false
 	DefaultTmpFileMinAgeMinutes      = 1440.0
-	DefaultStorageEventsEndpoint     = ""
+	DefaultStorageEventsEndpoint     = "tcp://*:5570"
 
 	// MaxFileQueueSize caps FILE_QUEUE_MAXSIZE. Both queues are Go channels,
 	// and a channel reserves memory for its full size at startup.
@@ -236,7 +236,7 @@ func FromEnvAndFlags(args []string) (Config, error) {
 		EnableTmpCleanup:          enableTmpCleanupValue,
 		TmpFileMinAgeMinutes:      tmpFileMinAgeMinutesValue,
 		LogFilePath:               stringSetting(flags, "log-file-path", *logFilePath, "LOG_FILE_PATH", ""),
-		StorageEventsEndpoint: stringSetting(
+		StorageEventsEndpoint: stringSettingAllowEmpty(
 			flags,
 			"storage-events-endpoint",
 			*storageEventsEndpoint,
@@ -253,6 +253,16 @@ func FromEnvAndFlags(args []string) (Config, error) {
 
 func stringSetting(_ *flag.FlagSet, _, flagValue, envName, fallback string) string {
 	if value := os.Getenv(envName); value != "" {
+		return value
+	}
+	if flagValue != fallback {
+		return flagValue
+	}
+	return fallback
+}
+
+func stringSettingAllowEmpty(_ *flag.FlagSet, _, flagValue, envName, fallback string) string {
+	if value, ok := os.LookupEnv(envName); ok {
 		return value
 	}
 	if flagValue != fallback {
