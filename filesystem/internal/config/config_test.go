@@ -3,6 +3,7 @@ package config
 
 import (
 	"math"
+	"os"
 	"testing"
 	"time"
 )
@@ -263,6 +264,38 @@ func TestTmpCleanupDefaultsOff(t *testing.T) {
 	}
 	if cfg.TmpFileMinAgeMinutes != 1440 {
 		t.Fatalf("temporary-file minimum age = %v, want 1440 minutes", cfg.TmpFileMinAgeMinutes)
+	}
+}
+
+func TestStorageEventsEndpointDefaultsToTCPPublisher(t *testing.T) {
+	previous, wasSet := os.LookupEnv("STORAGE_EVENTS_ENDPOINT")
+	_ = os.Unsetenv("STORAGE_EVENTS_ENDPOINT")
+	t.Cleanup(func() {
+		if wasSet {
+			_ = os.Setenv("STORAGE_EVENTS_ENDPOINT", previous)
+		} else {
+			_ = os.Unsetenv("STORAGE_EVENTS_ENDPOINT")
+		}
+	})
+
+	cfg, err := FromEnvAndFlags(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StorageEventsEndpoint != DefaultStorageEventsEndpoint {
+		t.Fatalf("storage events endpoint = %q, want %q", cfg.StorageEventsEndpoint, DefaultStorageEventsEndpoint)
+	}
+}
+
+func TestStorageEventsEndpointEnvironmentCanDisablePublishing(t *testing.T) {
+	t.Setenv("STORAGE_EVENTS_ENDPOINT", "")
+
+	cfg, err := FromEnvAndFlags([]string{"--storage-events-endpoint", "tcp://*:5570"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StorageEventsEndpoint != "" {
+		t.Fatalf("storage events endpoint = %q, want empty", cfg.StorageEventsEndpoint)
 	}
 }
 
