@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/cacheusers"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/deleter"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/filemeta"
@@ -86,7 +87,12 @@ func Run(
 	pendingPaths *pending.Paths,
 	logger *slog.Logger,
 	deletionLimiter *deleter.DeletionLimiter,
+	cacheGates ...*cacheusers.Gate,
 ) error {
+	var cacheGate *cacheusers.Gate
+	if len(cacheGates) > 0 {
+		cacheGate = cacheGates[0]
+	}
 	cachePath := filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory)
 	stats := Stats{}
 	tmpCleaner := tmpfiles.NewTemporaryFileCleaner(cfg, cachePath, folderQueue, logger, moduloRange[0] == 0, deletionLimiter)
@@ -96,20 +102,17 @@ func Run(
 
 	for {
 		queuedBeforeSweep := stats.Queued
-		err := scan(
-			ctx,
-			cfg,
-			cachePath,
-			moduloRange,
-			deletionActive,
-			fileQueue,
-			folderQueue,
-			pendingPaths,
-			&stats,
-			logger,
-			tmpCleaner,
+		err := scanWithCacheGate(
+			ctx, cacheGate, cfg, cachePath, moduloRange, deletionActive,
+			fileQueue, folderQueue, pendingPaths, &stats, logger, tmpCleaner,
 		)
-		tmpStats := tmpCleaner.Tick(ctx, false)
+		var tmpStats tmpfiles.Stats
+		if cacheGate == nil {
+			tmpStats = tmpCleaner.Tick(ctx, false)
+		} else if err := cacheGate.TryEnter(ctx); err == nil {
+			tmpStats = tmpCleaner.Tick(ctx, false)
+			cacheGate.Leave()
+		}
 		stats.TmpFilesDeleted = tmpStats.Deleted
 		stats.TmpFilesSkipped = tmpStats.SkippedRecent
 		stats.TmpFileErrors = tmpStats.Errors
@@ -156,6 +159,32 @@ func Run(
 	}
 }
 
+func scanWithCacheGate(
+	ctx context.Context,
+	cacheGate *cacheusers.Gate,
+	cfg *config.Config,
+	cachePath string,
+	moduloRange [2]uint64,
+	deletionActive *atomic.Bool,
+	fileQueue chan<- string,
+	folderQueue chan<- string,
+	pendingPaths *pending.Paths,
+	stats *Stats,
+	logger *slog.Logger,
+	tmpCleaner *tmpfiles.TemporaryFileCleaner,
+) (err error) {
+	if cacheGate == nil {
+		return scan(ctx, cfg, cachePath, moduloRange, deletionActive, fileQueue, folderQueue,
+			pendingPaths, stats, logger, tmpCleaner)
+	}
+	if err := cacheGate.Enter(ctx); err != nil {
+		return err
+	}
+	defer cacheGate.Leave()
+	return scan(ctx, cfg, cachePath, moduloRange, deletionActive, fileQueue, folderQueue,
+		pendingPaths, stats, logger, tmpCleaner, cacheGate)
+}
+
 func logScanError(logger *slog.Logger, err error, cachePath string, moduloRange [2]uint64, missingLogged bool) bool {
 	if !os.IsNotExist(err) {
 		logger.Error("Crawler scan failed", slog.Any("error", err))
@@ -187,7 +216,12 @@ func scan(
 	stats *Stats,
 	logger *slog.Logger,
 	tmpCleaner *tmpfiles.TemporaryFileCleaner,
+	cacheGates ...*cacheusers.Gate,
 ) error {
+	var cacheGate *cacheusers.Gate
+	if len(cacheGates) > 0 {
+		cacheGate = cacheGates[0]
+	}
 	walk := func(temporaryFilesOnly bool) error {
 		return filepath.WalkDir(cachePath, func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -209,7 +243,7 @@ func scan(
 			// not traverse their contents again.
 			if processRankDir(
 				ctx, cfg, path, moduloRange, deletionActive, fileQueue, folderQueue,
-				pendingPaths, stats, tmpCleaner, temporaryFilesOnly,
+				pendingPaths, stats, tmpCleaner, temporaryFilesOnly, cacheGate,
 			) {
 				return fs.SkipDir
 			}
@@ -238,7 +272,12 @@ func processRankDir(
 	stats *Stats,
 	tmpCleaner *tmpfiles.TemporaryFileCleaner,
 	temporaryFilesOnly bool,
+	cacheGates ...*cacheusers.Gate,
 ) bool {
+	var cacheGate *cacheusers.Gate
+	if len(cacheGates) > 0 {
+		cacheGate = cacheGates[0]
+	}
 	firstEntries, err := os.ReadDir(rankPath)
 	if err != nil {
 		return false
@@ -309,7 +348,7 @@ func processRankDir(
 					continue
 				}
 				hasBinFile = true
-				offerFile(ctx, cfg, path, deletionActive, fileQueue, pendingPaths, stats, tmpCleaner)
+				offerFile(ctx, cfg, path, deletionActive, fileQueue, pendingPaths, stats, tmpCleaner, cacheGate)
 			}
 			if !temporaryFilesOnly && !hasBinFile {
 				offerFolder(ctx, folderQueue, secondPath, cfg.DirCleanupTTL, stats)
@@ -341,10 +380,11 @@ func offerFile(
 	pendingPaths *pending.Paths,
 	stats *Stats,
 	tmpCleaner *tmpfiles.TemporaryFileCleaner,
+	cacheGates ...*cacheusers.Gate,
 ) {
 	if !waitForQueueSlot(ctx, deletionActive, fileQueue, cfg.FileQueueMinSize, cfg.FileQueueMaxSize, func() {
 		tmpCleaner.Tick(ctx, false)
-	}) {
+	}, cacheGates...) {
 		return
 	}
 
@@ -377,6 +417,10 @@ func offerFile(
 			pendingPaths.Remove(path)
 			return
 		case <-time.After(queuePollInterval):
+			if len(cacheGates) > 0 && cacheGates[0] != nil && cacheGates[0].Paused() {
+				pendingPaths.Remove(path)
+				return
+			}
 			tmpCleaner.Tick(ctx, false)
 		}
 	}
@@ -389,9 +433,17 @@ func waitForQueueSlot(
 	minQueueSize int,
 	maxQueueSize int,
 	onWait func(),
+	cacheGates ...*cacheusers.Gate,
 ) bool {
+	var cacheGate *cacheusers.Gate
+	if len(cacheGates) > 0 {
+		cacheGate = cacheGates[0]
+	}
 	for {
 		if ctx.Err() != nil {
+			return false
+		}
+		if cacheGate != nil && cacheGate.Paused() {
 			return false
 		}
 		targetSize := minQueueSize

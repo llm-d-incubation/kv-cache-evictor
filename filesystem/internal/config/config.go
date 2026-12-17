@@ -31,6 +31,12 @@ const (
 	DefaultEnableTmpCleanup          = false
 	DefaultTmpFileMinAgeMinutes      = 1440.0
 	DefaultStorageEventsEndpoint     = ""
+	DefaultFSHealthPodIdentifier     = "SHARED_STORAGE"
+	DefaultFSHealthPVCNamespace      = ""
+	DefaultFSHealthPVCName           = ""
+	DefaultFSHealthProbeInterval     = 30 * time.Second
+	DefaultFSHealthProbeTimeout      = 5 * time.Second
+	DefaultFSHealthResetTimeout      = 5 * time.Minute
 
 	// MaxFileQueueSize caps FILE_QUEUE_MAXSIZE. Both queues are Go channels,
 	// and a channel reserves memory for its full size at startup.
@@ -58,6 +64,12 @@ type Config struct {
 	TmpFileMinAgeMinutes      float64
 	LogFilePath               string
 	StorageEventsEndpoint     string
+	FSHealthPodIdentifier     string
+	FSHealthPVCNamespace      string
+	FSHealthPVCName           string
+	FSHealthProbeInterval     time.Duration
+	FSHealthProbeTimeout      time.Duration
+	FSHealthResetTimeout      time.Duration
 }
 
 func FromEnv() (Config, error) {
@@ -111,6 +123,36 @@ func FromEnvAndFlags(args []string) (Config, error) {
 	logFilePath := flags.String("log-file-path", "", "additional log file path")
 	storageEventsEndpoint := flags.String(
 		"storage-events-endpoint", DefaultStorageEventsEndpoint, "ZMQ endpoint for BlockRemoved events",
+	)
+	fsHealthPodIdentifier := flags.String(
+		"fs-health-pod-identifier",
+		DefaultFSHealthPodIdentifier,
+		"identifier published in the filesystem health event topic",
+	)
+	fsHealthPVCNamespace := flags.String(
+		"fs-health-pvc-namespace",
+		DefaultFSHealthPVCNamespace,
+		"Kubernetes namespace of the cache PVC",
+	)
+	fsHealthPVCName := flags.String(
+		"fs-health-pvc-name",
+		DefaultFSHealthPVCName,
+		"name of the cache PVC",
+	)
+	fsHealthProbeIntervalSeconds := flags.Float64(
+		"fs-health-probe-interval-seconds",
+		durationToSeconds(DefaultFSHealthProbeInterval),
+		"filesystem health probe interval in seconds",
+	)
+	fsHealthProbeTimeoutSeconds := flags.Float64(
+		"fs-health-probe-timeout-seconds",
+		durationToSeconds(DefaultFSHealthProbeTimeout),
+		"filesystem health probe timeout in seconds",
+	)
+	fsHealthResetTimeoutSeconds := flags.Float64(
+		"fs-health-reset-timeout-seconds",
+		durationToSeconds(DefaultFSHealthResetTimeout),
+		"maximum time to wait for filesystem cache cleanup",
 	)
 
 	if err := flags.Parse(args); err != nil {
@@ -215,7 +257,54 @@ func FromEnvAndFlags(args []string) (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("invalid TMP_FILE_MIN_AGE_MINUTES: %w", err)
 	}
-
+	fsHealthProbeIntervalSecondsValue, err := floatSetting(
+		flags,
+		"fs-health-probe-interval-seconds",
+		*fsHealthProbeIntervalSeconds,
+		"FS_HEALTH_PROBE_INTERVAL_SECONDS",
+		durationToSeconds(DefaultFSHealthProbeInterval),
+	)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid FS_HEALTH_PROBE_INTERVAL_SECONDS: %w", err)
+	}
+	if math.IsNaN(fsHealthProbeIntervalSecondsValue) || math.IsInf(fsHealthProbeIntervalSecondsValue, 0) {
+		return Config{}, fmt.Errorf("invalid FS_HEALTH_PROBE_INTERVAL_SECONDS: value must be finite")
+	}
+	if fsHealthProbeIntervalSecondsValue > float64(math.MaxInt64)/float64(time.Second) {
+		return Config{}, fmt.Errorf("invalid FS_HEALTH_PROBE_INTERVAL_SECONDS: value is too large")
+	}
+	fsHealthProbeTimeoutSecondsValue, err := floatSetting(
+		flags,
+		"fs-health-probe-timeout-seconds",
+		*fsHealthProbeTimeoutSeconds,
+		"FS_HEALTH_PROBE_TIMEOUT_SECONDS",
+		durationToSeconds(DefaultFSHealthProbeTimeout),
+	)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid FS_HEALTH_PROBE_TIMEOUT_SECONDS: %w", err)
+	}
+	if math.IsNaN(fsHealthProbeTimeoutSecondsValue) || math.IsInf(fsHealthProbeTimeoutSecondsValue, 0) {
+		return Config{}, fmt.Errorf("invalid FS_HEALTH_PROBE_TIMEOUT_SECONDS: value must be finite")
+	}
+	if fsHealthProbeTimeoutSecondsValue > float64(math.MaxInt64)/float64(time.Second) {
+		return Config{}, fmt.Errorf("invalid FS_HEALTH_PROBE_TIMEOUT_SECONDS: value is too large")
+	}
+	fsHealthResetTimeoutSecondsValue, err := floatSetting(
+		flags,
+		"fs-health-reset-timeout-seconds",
+		*fsHealthResetTimeoutSeconds,
+		"FS_HEALTH_RESET_TIMEOUT_SECONDS",
+		durationToSeconds(DefaultFSHealthResetTimeout),
+	)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid FS_HEALTH_RESET_TIMEOUT_SECONDS: %w", err)
+	}
+	if math.IsNaN(fsHealthResetTimeoutSecondsValue) || math.IsInf(fsHealthResetTimeoutSecondsValue, 0) {
+		return Config{}, fmt.Errorf("invalid FS_HEALTH_RESET_TIMEOUT_SECONDS: value must be finite")
+	}
+	if fsHealthResetTimeoutSecondsValue > float64(math.MaxInt64)/float64(time.Second) {
+		return Config{}, fmt.Errorf("invalid FS_HEALTH_RESET_TIMEOUT_SECONDS: value is too large")
+	}
 	cfg := Config{
 		PVCMountPath:              stringSetting(flags, "pvc-mount-path", *pvcMountPath, "PVC_MOUNT_PATH", DefaultPVCMountPath),
 		CacheDirectory:            stringSetting(flags, "cache-directory", *cacheDirectory, "CACHE_DIRECTORY", DefaultCacheDirectory),
@@ -242,6 +331,30 @@ func FromEnvAndFlags(args []string) (Config, error) {
 			*storageEventsEndpoint,
 			"STORAGE_EVENTS_ENDPOINT",
 			DefaultStorageEventsEndpoint,
+		),
+		FSHealthProbeInterval: secondsToDuration(fsHealthProbeIntervalSecondsValue),
+		FSHealthProbeTimeout:  secondsToDuration(fsHealthProbeTimeoutSecondsValue),
+		FSHealthResetTimeout:  secondsToDuration(fsHealthResetTimeoutSecondsValue),
+		FSHealthPodIdentifier: stringSetting(
+			flags,
+			"fs-health-pod-identifier",
+			*fsHealthPodIdentifier,
+			"FS_HEALTH_POD_IDENTIFIER",
+			DefaultFSHealthPodIdentifier,
+		),
+		FSHealthPVCNamespace: stringSetting(
+			flags,
+			"fs-health-pvc-namespace",
+			*fsHealthPVCNamespace,
+			"FS_HEALTH_PVC_NAMESPACE",
+			DefaultFSHealthPVCNamespace,
+		),
+		FSHealthPVCName: stringSetting(
+			flags,
+			"fs-health-pvc-name",
+			*fsHealthPVCName,
+			"FS_HEALTH_PVC_NAME",
+			DefaultFSHealthPVCName,
 		),
 	}
 
@@ -337,6 +450,18 @@ func (c *Config) Validate() error {
 	}
 	if c.DirCleanupTTL < 0 {
 		return fmt.Errorf("DIR_CLEANUP_TTL_SECONDS must not be negative")
+	}
+	if c.FSHealthProbeInterval <= 0 {
+		return fmt.Errorf("FS_HEALTH_PROBE_INTERVAL_SECONDS must be greater than 0")
+	}
+	if c.FSHealthProbeTimeout <= 0 {
+		return fmt.Errorf("FS_HEALTH_PROBE_TIMEOUT_SECONDS must be greater than 0")
+	}
+	if c.FSHealthResetTimeout <= 0 {
+		return fmt.Errorf("FS_HEALTH_RESET_TIMEOUT_SECONDS must be greater than 0")
+	}
+	if c.FSHealthPodIdentifier == "" || strings.Contains(c.FSHealthPodIdentifier, "@") {
+		return fmt.Errorf("FS_HEALTH_POD_IDENTIFIER must be non-empty and must not contain %q", "@")
 	}
 	if c.EnableTmpCleanup {
 		maxMinutes := float64(math.MaxInt64) / float64(time.Minute)
