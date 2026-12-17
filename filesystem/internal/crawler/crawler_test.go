@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/cacheusers"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/tmpfiles"
@@ -679,6 +680,17 @@ func TestWaitForQueueSlotStopsWhenContextIsCancelled(t *testing.T) {
 
 	if waitForQueueSlot(ctx, &atomic.Bool{}, make(chan string, 10), 10, 10, nil) {
 		t.Fatal("expected no slot after the context is cancelled, even with free space")
+	}
+}
+
+func TestWaitForQueueSlotStopsWhenEvictorWorkersArePaused(t *testing.T) {
+	gate := cacheusers.NewGate()
+	gate.Pause()
+	fileQueue := make(chan string, 1)
+	fileQueue <- "full"
+
+	if waitForQueueSlot(context.Background(), &atomic.Bool{}, fileQueue, 1, 10, nil, gate) {
+		t.Fatal("expected queue wait to stop when evictor internal workers are paused")
 	}
 }
 
