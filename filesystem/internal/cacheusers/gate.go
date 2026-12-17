@@ -91,6 +91,12 @@ func (g *Gate) Wait(ctx context.Context) error {
 	return nil
 }
 
+func (g *Gate) Paused() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.paused
+}
+
 func (g *Gate) notifyLocked() {
 	close(g.changed)
 	g.changed = make(chan struct{})
