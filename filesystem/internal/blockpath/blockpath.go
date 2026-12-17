@@ -58,26 +58,21 @@ func BlockHashFromPath(path string) (uint64, bool) {
 	return parsed, err == nil
 }
 
-// ModelConfigPath returns the config.json path for the model that owns a cache file.
-// It supports both the current sibling rank-directory layout and the legacy recursive layout.
+// ModelConfigPath returns the config.json path for an event-capable cache file.
+// The legacy recursive layout is intentionally not supported here because it
+// has no config.json from which to read the model name.
 func ModelConfigPath(cachePath, path string) (string, bool) {
 	relative, err := filepath.Rel(cachePath, path)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
 		return "", false
 	}
 	parts := strings.Split(relative, string(os.PathSeparator))
-	if len(parts) < 2 {
+	if len(parts) != 4 {
 		return "", false
 	}
 
-	// Check the recursive layout first. Otherwise a model directory named
-	// <model>_r<rank> is mistaken for a sibling rank directory.
-	if len(parts) >= 6 && IsLegacyRankDir(parts[1]) && isHexBucketName(parts[3], 2, 4) {
-		return filepath.Join(cachePath, parts[0], "config.json"), true
-	}
-
 	match := rankDirPattern.FindStringSubmatch(parts[0])
-	if match == nil {
+	if match == nil || !isHexBucketName(parts[1], 2, 4) {
 		return "", false
 	}
 	return filepath.Join(cachePath, match[1], "config.json"), true

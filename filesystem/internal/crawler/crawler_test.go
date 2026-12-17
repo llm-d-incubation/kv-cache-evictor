@@ -141,7 +141,6 @@ func TestScanProcessesRecursiveLayoutWhenModelNameEndsWithRankSuffix(t *testing.
 	cfg := &config.Config{
 		PVCMountPath:            root,
 		CacheDirectory:          "cache",
-		StorageEventsEndpoint:   "tcp://127.0.0.1:5570",
 		FileQueueMaxSize:        10,
 		FileQueueMinSize:        10,
 		FileAccessTimeThreshold: time.Hour,
@@ -172,9 +171,6 @@ func TestScanProcessesRecursiveLayoutWhenModelNameEndsWithRankSuffix(t *testing.
 	}
 	if got := <-fileQueue; got != coldFile {
 		t.Fatalf("queued %q, want %q", got, coldFile)
-	}
-	if stats.InvalidEventCandidates != 0 {
-		t.Fatalf("invalid event candidates = %d, want 0", stats.InvalidEventCandidates)
 	}
 }
 
@@ -232,9 +228,19 @@ func TestRepeatedScansDoNotQueueInvalidBlockFileNameWhenStorageEventsAreRequired
 	}
 }
 
-func TestScanDoesNotQueueUnsupportedLayoutWhenStorageEventsAreRequired(t *testing.T) {
+func TestScanDoesNotQueueLegacyLayoutWhenStorageEventsAreRequired(t *testing.T) {
 	root := t.TempDir()
-	secondBucket := filepath.Join(root, "cache", "model", "extra", "rank_0", "dtype", "ab", "de_g0")
+	secondBucket := filepath.Join(
+		root,
+		"cache",
+		"model_r0",
+		"block_size_16_blocks_per_file_256",
+		"tp_1_pp_size_1_pcp_size_1",
+		"rank_0",
+		"bfloat16",
+		"ab",
+		"de_g0",
+	)
 	if err := os.MkdirAll(secondBucket, 0o750); err != nil {
 		t.Fatal(err)
 	}

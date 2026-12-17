@@ -619,11 +619,52 @@ func TestFlushDoesNotWaitForConfigOutsideRankDirectory(t *testing.T) {
 	}
 }
 
-func TestFlushPublishesAndDeletesRecursiveLayout(t *testing.T) {
+func TestFlushDeletesLegacyLayoutWithoutStorageEvents(t *testing.T) {
 	root := t.TempDir()
 	cachePath := filepath.Join(root, "cache")
-	writeModelConfig(t, cachePath, "model", "test-model")
-	bucket := filepath.Join(cachePath, "model", "rank_0", "dtype", "ab", "de_g0")
+	bucket := filepath.Join(
+		cachePath,
+		"model",
+		"block_size_16_blocks_per_file_256",
+		"tp_1_pp_size_1_pcp_size_1",
+		"rank_0",
+		"bfloat16",
+		"ab",
+		"de_g0",
+	)
+	if err := os.MkdirAll(bucket, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(bucket, "0000000000000001.bin")
+	if err := os.WriteFile(path, []byte("cache"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
+	deleter, _ := newTestDeleter(cfg, nil)
+	deleter.flush(context.Background(), []string{path}, make(chan string, 1), slog.New(slog.DiscardHandler))
+
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("legacy cache file still exists: %v", err)
+	}
+	if got := deleter.filesDeleted.Load(); got != 1 {
+		t.Fatalf("deleted files = %d, want 1", got)
+	}
+}
+
+func TestFlushKeepsLegacyLayoutWhenStorageEventsAreRequired(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	bucket := filepath.Join(
+		cachePath,
+		"model",
+		"block_size_16_blocks_per_file_256",
+		"tp_1_pp_size_1_pcp_size_1",
+		"rank_0",
+		"bfloat16",
+		"ab",
+		"de_g0",
+	)
 	if err := os.MkdirAll(bucket, 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -633,15 +674,19 @@ func TestFlushPublishesAndDeletesRecursiveLayout(t *testing.T) {
 	}
 
 	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
-	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
+	cfg := &config.Config{
+		PVCMountPath:          root,
+		CacheDirectory:        "cache",
+		StorageEventsEndpoint: "tcp://127.0.0.1:5570",
+	}
 	deleter, _ := newTestDeleter(cfg, publisher)
 	deleter.flush(context.Background(), []string{path}, make(chan string, 1), slog.New(slog.DiscardHandler))
 
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("recursive-layout cache file still exists: %v", err)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("legacy cache file disappeared without an event: %v", err)
 	}
-	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 1 {
-		t.Fatalf("recursive-layout hashes = %v, want [1]", got)
+	if len(publisher.hashes) != 0 {
+		t.Fatalf("published hashes for legacy cache = %v, want none", publisher.hashes)
 	}
 }
 
@@ -884,7 +929,11 @@ func TestFlushPublishesFullWidthBlockHashes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := &config.Config{PVCMountPath: root, CacheDirectory: "cache"}
+	cfg := &config.Config{
+		PVCMountPath:          root,
+		CacheDirectory:        "cache",
+		StorageEventsEndpoint: "tcp://127.0.0.1:5570",
+	}
 	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
 	deleter, _ := newTestDeleter(cfg, publisher)
 	deleter.flush(context.Background(), []string{filePath}, nil, slog.New(slog.DiscardHandler))

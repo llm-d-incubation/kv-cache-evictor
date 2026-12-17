@@ -249,6 +249,11 @@ func processRankDir(
 
 	_, isFlatRankDir := flatRankModulo(rankPath)
 	isRankDir := isFlatRankDir
+	if isFlatRankDir && hasNestedModelLayout(firstEntries) {
+		// A model name may itself end in _r<rank>. Do not mistake its
+		// legacy nested contents for a flat rank directory.
+		isRankDir = false
+	}
 	hasFirstBucket := false
 	for _, firstEntry := range firstEntries {
 		if ctx.Err() != nil {
@@ -474,6 +479,18 @@ func isHexBucketName(name string, minLength, maxLength int) bool {
 	}
 	_, err := strconv.ParseUint(name, 16, 64)
 	return err == nil
+}
+
+func hasNestedModelLayout(entries []os.DirEntry) bool {
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if blockpath.IsLegacyRankDir(entry.Name()) || strings.HasPrefix(entry.Name(), "block_size_") {
+			return true
+		}
+	}
+	return false
 }
 
 func validCount(count int) bool {

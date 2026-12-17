@@ -55,22 +55,25 @@ The current vLLM `FileMapper` writes the model base directory and rank directori
 
 `my-model_abc123` is the safe model name plus a digest of the filesystem configuration.
 
-### Legacy recursive layout
+### Legacy recursive layout (cleanup-only)
 
-For compatibility with older filesystem caches, the scanner also handles this nested layout:
+Older Python filesystem caches used this nested layout:
 
 ```text
 <cache-root>/
 └── my-model/
-    ├── config.json
-    └── rank_0/
-        └── dtype/
-            └── ab/           # first hash bucket
-                └── de_g0/     # second hash bucket and group
-                    └── <block-hash>.bin
+    └── block_size_<n>_blocks_per_file_<n>/
+        └── tp_<n>_pp_size_<n>_pcp_size_<n>/
+            └── rank_0/
+                └── <dtype>/
+                    └── ab/           # first hash bucket
+                        └── de_g0/     # second hash bucket and group
+                            └── <block-hash>.bin
 ```
 
-In this layout, the model directory contains both `config.json` and the rank directory.
+This layout has no `config.json`, so it has no model metadata for a `BlockRemoved` event.
+The evictor will remove its cold `.bin` files only when `STORAGE_EVENTS_ENDPOINT` is empty. Otherwise, it can cauuse llm-d-router falsely route to that pvc with missing block.
+When storage events are required, it keeps these files on disk to avoid deleting a block without publishing its removal.
 
 The first hex bucket is assigned to crawler workers by its value modulo 16.
 `HEX_BUCKET_LEN` must match the first-bucket name length used by the cache and must be between 2 and 4.
