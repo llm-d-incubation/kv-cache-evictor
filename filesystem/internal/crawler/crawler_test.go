@@ -123,6 +123,235 @@ func TestScanProcessesRecursiveLayoutWithTwoCharacterBucket(t *testing.T) {
 	}
 }
 
+func TestScanProcessesRecursiveLayoutWhenModelNameEndsWithRankSuffix(t *testing.T) {
+	root := t.TempDir()
+	rankDir := filepath.Join(
+		root, "cache",
+		"model_r0",
+		"block_size_16_blocks_per_file_256",
+		"tp_1_pp_size_1_pcp_size_1",
+		"rank_0",
+		"bfloat16",
+	)
+	secondBucket := filepath.Join(rankDir, "ab", "de_g0")
+	if err := os.MkdirAll(secondBucket, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	coldFile := filepath.Join(secondBucket, "0000000000000000.bin")
+	writeFile(t, coldFile, "cold")
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(coldFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:            root,
+		CacheDirectory:          "cache",
+		FileQueueMaxSize:        10,
+		FileQueueMinSize:        10,
+		FileAccessTimeThreshold: time.Hour,
+		HexBucketLen:            2,
+	}
+	fileQueue := make(chan string, 1)
+	stats := Stats{}
+
+	err := scan(
+		context.Background(),
+		cfg,
+		filepath.Join(root, "cache"),
+		[2]uint64{0, 15},
+		&atomic.Bool{},
+		fileQueue,
+		nil,
+		pending.NewPaths(),
+		&stats,
+		slog.New(slog.DiscardHandler),
+		testTmpCleaner(cfg, root),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if stats.Queued != 1 {
+		t.Fatalf("queued %d files, want 1", stats.Queued)
+	}
+	if got := <-fileQueue; got != coldFile {
+		t.Fatalf("queued %q, want %q", got, coldFile)
+	}
+}
+
+func TestRepeatedScansDoNotQueueInvalidBlockFileNameWhenStorageEventsAreRequired(t *testing.T) {
+	root := t.TempDir()
+	secondBucket := filepath.Join(root, "cache", "model_digest_r0", "abc", "de_g0")
+	if err := os.MkdirAll(secondBucket, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	invalidFile := filepath.Join(secondBucket, "junk.bin")
+	writeFile(t, invalidFile, "cold")
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(invalidFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:            root,
+		CacheDirectory:          "cache",
+		StorageEventsEndpoint:   "tcp://127.0.0.1:5570",
+		FileQueueMaxSize:        10,
+		FileQueueMinSize:        10,
+		FileAccessTimeThreshold: time.Hour,
+		HexBucketLen:            3,
+	}
+	fileQueue := make(chan string, 1)
+	stats := Stats{}
+
+	for range 2 {
+		err := scan(
+			context.Background(),
+			cfg,
+			filepath.Join(root, "cache"),
+			[2]uint64{0, 15},
+			&atomic.Bool{},
+			fileQueue,
+			nil,
+			pending.NewPaths(),
+			&stats,
+			slog.New(slog.DiscardHandler),
+			testTmpCleaner(cfg, root),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	select {
+	case path := <-fileQueue:
+		t.Fatalf("queued invalid block file name: %q", path)
+	default:
+	}
+	if stats.InvalidEventCandidates != 2 {
+		t.Fatalf("invalid event candidates = %d, want 2", stats.InvalidEventCandidates)
+	}
+}
+
+func TestScanDoesNotQueueLegacyLayoutWhenStorageEventsAreRequired(t *testing.T) {
+	root := t.TempDir()
+	secondBucket := filepath.Join(
+		root,
+		"cache",
+		"model_r0",
+		"block_size_16_blocks_per_file_256",
+		"tp_1_pp_size_1_pcp_size_1",
+		"rank_0",
+		"bfloat16",
+		"ab",
+		"de_g0",
+	)
+	if err := os.MkdirAll(secondBucket, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	unsupportedFile := filepath.Join(secondBucket, "0000000000000000.bin")
+	writeFile(t, unsupportedFile, "cold")
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(unsupportedFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:            root,
+		CacheDirectory:          "cache",
+		StorageEventsEndpoint:   "tcp://127.0.0.1:5570",
+		FileQueueMaxSize:        10,
+		FileQueueMinSize:        10,
+		FileAccessTimeThreshold: time.Hour,
+		HexBucketLen:            2,
+	}
+	fileQueue := make(chan string, 1)
+	stats := Stats{}
+
+	err := scan(
+		context.Background(),
+		cfg,
+		filepath.Join(root, "cache"),
+		[2]uint64{0, 15},
+		&atomic.Bool{},
+		fileQueue,
+		nil,
+		pending.NewPaths(),
+		&stats,
+		slog.New(slog.DiscardHandler),
+		testTmpCleaner(cfg, root),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case path := <-fileQueue:
+		t.Fatalf("queued file from unsupported layout: %q", path)
+	default:
+	}
+	if stats.InvalidEventCandidates != 1 {
+		t.Fatalf("invalid event candidates = %d, want 1", stats.InvalidEventCandidates)
+	}
+}
+
+func TestScanQueuesSupportedLayoutWithoutConfigWhenStorageEventsAreRequired(t *testing.T) {
+	root := t.TempDir()
+	secondBucket := filepath.Join(root, "cache", "model_digest_r0", "abc", "de_g0")
+	if err := os.MkdirAll(secondBucket, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	coldFile := filepath.Join(secondBucket, "0000000000000000.bin")
+	writeFile(t, coldFile, "cold")
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(coldFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:            root,
+		CacheDirectory:          "cache",
+		StorageEventsEndpoint:   "tcp://127.0.0.1:5570",
+		FileQueueMaxSize:        10,
+		FileQueueMinSize:        10,
+		FileAccessTimeThreshold: time.Hour,
+		HexBucketLen:            3,
+	}
+	fileQueue := make(chan string, 1)
+	stats := Stats{}
+
+	err := scan(
+		context.Background(),
+		cfg,
+		filepath.Join(root, "cache"),
+		[2]uint64{0, 15},
+		&atomic.Bool{},
+		fileQueue,
+		nil,
+		pending.NewPaths(),
+		&stats,
+		slog.New(slog.DiscardHandler),
+		testTmpCleaner(cfg, root),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case path := <-fileQueue:
+		if path != coldFile {
+			t.Fatalf("queued %q, want %q", path, coldFile)
+		}
+	default:
+		t.Fatal("did not queue supported layout while config.json may become readable")
+	}
+	if stats.InvalidEventCandidates != 0 {
+		t.Fatalf("invalid event candidates = %d, want 0", stats.InvalidEventCandidates)
+	}
+}
+
 func TestScanCleansStaleTemporaryFileWithoutQueueingIt(t *testing.T) {
 	root := t.TempDir()
 	secondBucket := filepath.Join(root, "cache", "model_digest_r0", "abc", "de_g0")

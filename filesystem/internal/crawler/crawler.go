@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/blockpath"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/deleter"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/filemeta"
@@ -28,15 +29,16 @@ const (
 )
 
 type Stats struct {
-	Discovered      int
-	Queued          int
-	SkippedHot      int
-	StatErrors      int
-	EmptyDirs       int
-	DuplicatePaths  int
-	TmpFilesDeleted int
-	TmpFilesSkipped int
-	TmpFileErrors   int
+	Discovered             int
+	Queued                 int
+	SkippedHot             int
+	StatErrors             int
+	EmptyDirs              int
+	DuplicatePaths         int
+	InvalidEventCandidates int
+	TmpFilesDeleted        int
+	TmpFilesSkipped        int
+	TmpFileErrors          int
 }
 
 func HexModuloRanges(count int) [][2]uint64 {
@@ -139,6 +141,7 @@ func Run(
 				slog.Int("statErrors", stats.StatErrors),
 				slog.Int("emptyDirsQueued", stats.EmptyDirs),
 				slog.Int("duplicatePathsSkipped", stats.DuplicatePaths),
+				slog.Int("invalidEventCandidates", stats.InvalidEventCandidates),
 				slog.Int("queueSize", len(fileQueue)),
 			)
 		}
@@ -246,10 +249,21 @@ func processRankDir(
 
 	_, isFlatRankDir := flatRankModulo(rankPath)
 	isRankDir := isFlatRankDir
+	if isFlatRankDir && hasNestedModelLayout(firstEntries) {
+		// A model name may itself end in _r<rank>. Do not mistake its
+		// legacy nested contents for a flat rank directory.
+		isRankDir = false
+	}
 	hasFirstBucket := false
 	for _, firstEntry := range firstEntries {
 		if ctx.Err() != nil {
 			return isRankDir
+		}
+
+		// A legacy model root can itself end in _r<rank>. Its rank_ directory
+		// identifies it, so let WalkDir descend into the recursive layout.
+		if firstEntry.IsDir() && blockpath.IsLegacyRankDir(firstEntry.Name()) {
+			return false
 		}
 
 		// Recursive layouts can use a 2-4 character first-level hex bucket.
@@ -349,6 +363,13 @@ func offerFile(
 	}
 
 	stats.Discovered++
+	if cfg.StorageEventsEndpoint != "" {
+		cachePath := filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory)
+		if _, ok := blockpath.RemovalCandidateForPath(cachePath, path); !ok {
+			stats.InvalidEventCandidates++
+			return
+		}
+	}
 	if pendingPaths.Contains(path) {
 		stats.DuplicatePaths++
 		return
@@ -458,6 +479,18 @@ func isHexBucketName(name string, minLength, maxLength int) bool {
 	}
 	_, err := strconv.ParseUint(name, 16, 64)
 	return err == nil
+}
+
+func hasNestedModelLayout(entries []os.DirEntry) bool {
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		if blockpath.IsLegacyRankDir(entry.Name()) || strings.HasPrefix(entry.Name(), "block_size_") {
+			return true
+		}
+	}
+	return false
 }
 
 func validCount(count int) bool {
