@@ -72,7 +72,7 @@ Older Python filesystem caches used this nested layout:
 ```
 
 This layout has no `config.json`, so it has no model metadata for a `BlockRemoved` event.
-The evictor will remove its cold `.bin` files only when `STORAGE_EVENTS_ENDPOINT` is empty. Otherwise, it can cauuse llm-d-router falsely route to that pvc with missing block.
+The evictor will remove its cold `.bin` files only when `STORAGE_EVENTS_ENDPOINT` is empty.  Otherwise, deleting one would leave llm-d-router's storage-tier index stale, so a request could be routed expecting a cache hit that no longer exists.
 When storage events are required, it keeps these files on disk to avoid deleting a block without publishing its removal.
 
 The first hex bucket is assigned to crawler workers by its value modulo 16.
