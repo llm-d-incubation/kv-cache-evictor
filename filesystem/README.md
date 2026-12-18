@@ -155,7 +155,7 @@ Eligible `.bin` files stay on disk until the publisher starts.
 
 ZMQ `tcp://` event publishing is not encrypted or authenticated. It is disabled by default.
 In standalone mode, set `events.networkPolicy.enabled` and list the subscriber pods in `events.networkPolicy.from`.
-Kubernetes combines the ingress allowed by every NetworkPolicy that selects the evictor Pod, so check all matching policies. 
+Kubernetes combines the ingress allowed by every NetworkPolicy that selects the evictor Pod, so check all matching policies.
 A NetworkPolicy does not encrypt traffic; use service-mesh mTLS or a TLS proxy when the cluster network is not trusted.
 In sidecar mode, bind the publisher to loopback when the subscriber is in the same Pod.
 
