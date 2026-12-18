@@ -125,7 +125,14 @@ func TestScanProcessesRecursiveLayoutWithTwoCharacterBucket(t *testing.T) {
 
 func TestScanProcessesRecursiveLayoutWhenModelNameEndsWithRankSuffix(t *testing.T) {
 	root := t.TempDir()
-	rankDir := filepath.Join(root, "cache", "model_r0", "rank_0", "dtype")
+	rankDir := filepath.Join(
+		root, "cache",
+		"model_r0",
+		"block_size_16_blocks_per_file_256",
+		"tp_1_pp_size_1_pcp_size_1",
+		"rank_0",
+		"bfloat16",
+	)```
 	secondBucket := filepath.Join(rankDir, "ab", "de_g0")
 	if err := os.MkdirAll(secondBucket, 0o750); err != nil {
 		t.Fatal(err)
