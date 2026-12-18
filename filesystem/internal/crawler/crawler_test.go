@@ -132,7 +132,7 @@ func TestScanProcessesRecursiveLayoutWhenModelNameEndsWithRankSuffix(t *testing.
 		"tp_1_pp_size_1_pcp_size_1",
 		"rank_0",
 		"bfloat16",
-	)```
+	)
 	secondBucket := filepath.Join(rankDir, "ab", "de_g0")
 	if err := os.MkdirAll(secondBucket, 0o750); err != nil {
 		t.Fatal(err)
