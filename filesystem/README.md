@@ -66,7 +66,7 @@ Older Python filesystem caches used this nested layout:
         └── tp_<n>_pp_size_<n>_pcp_size_<n>/
             └── rank_0/
                 └── <dtype>/
-                    └── ab/           # first hash bucket
+                    └── abc/           # first hash bucket
                         └── de_g0/     # second hash bucket and group
                             └── <block-hash>.bin
 ```
