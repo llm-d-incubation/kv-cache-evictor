@@ -158,7 +158,10 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 
 	if d.cfg.DryRun {
 		d.filesDeleted.Add(uint64(len(batch)))
-		logger.Debug("Dry-run deletion batch", slog.Int("files", len(batch)))
+		logger.Debug(
+			"Dry-run deletion batch is a snapshot; real deletion may skip files that became hot",
+			slog.Int("files", len(batch)),
+		)
 		return
 	}
 
