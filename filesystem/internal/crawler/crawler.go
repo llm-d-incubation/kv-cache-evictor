@@ -88,6 +88,7 @@ func Run(
 	pendingPaths *pending.Paths,
 	logger *slog.Logger,
 	deletionLimiter *deleter.DeletionLimiter,
+	deletionActivationCount *atomic.Uint64,
 ) error {
 	cachePath := filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory)
 	stats := Stats{}
@@ -97,6 +98,7 @@ func Run(
 	cacheRootMissingLogged := false
 
 	for {
+		activationBeforeSweep := deletionActivationCount.Load()
 		queuedBeforeSweep := stats.Queued
 		err := scan(
 			ctx,
@@ -123,7 +125,11 @@ func Run(
 		} else {
 			cacheRootMissingLogged = false
 		}
-		rescanDelay = nextRescanDelay(rescanDelay, stats.Queued-queuedBeforeSweep)
+		rescanDelay = nextRescanDelay(
+			rescanDelay,
+			stats.Queued-queuedBeforeSweep,
+			deletionActive.Load(),
+		)
 
 		// Log status between sweeps, at most once per statusInterval.
 		// This is kept out of the select below so it cannot cut the rescan delay short.
@@ -146,15 +152,13 @@ func Run(
 			)
 		}
 
-		select {
-		case <-ctx.Done():
+		if !waitForRescan(ctx, rescanDelay, deletionActivationCount, activationBeforeSweep) {
 			logger.Info("Crawler stopped",
 				slog.Int("discovered", stats.Discovered),
 				slog.Int("queued", stats.Queued),
 				slog.Int("tmpFilesDeleted", stats.TmpFilesDeleted),
 			)
 			return nil
-		case <-time.After(rescanDelay):
 		}
 	}
 }
@@ -436,11 +440,44 @@ func waitForQueueSlot(
 	}
 }
 
-func nextRescanDelay(previousDelay time.Duration, queuedThisSweep int) time.Duration {
-	if queuedThisSweep > 0 {
+// nextRescanDelay slows scans when no files are queued.
+// When deletion is inactive, queued files only fill FILE_QUEUE_MIN_SIZE, so they do not reset the rescan delay.
+// When deletion is active, queued files reset the delay so cleanup can fill FILE_QUEUE_MAXSIZE.
+func nextRescanDelay(previousDelay time.Duration, filesQueuedThisSweep int, deletionActive bool) time.Duration {
+	if deletionActive && filesQueuedThisSweep > 0 {
 		return rescanDelayMin
 	}
 	return min(previousDelay*2, rescanDelayMax)
+}
+
+// waitForRescan waits before the next scan. When deletion becomes active, it wakes early so the crawler can fill FILE_QUEUE_MAXSIZE.
+// When the evictor is stopping, context cancellation ends the wait.
+func waitForRescan(
+	ctx context.Context,
+	delay time.Duration,
+	deletionActivationCount *atomic.Uint64,
+	activationBeforeSweep uint64,
+) bool {
+	if deletionActivationCount.Load() != activationBeforeSweep {
+		return true
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	poll := time.NewTicker(queuePollInterval)
+	defer poll.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-timer.C:
+			return true
+		case <-poll.C:
+			if deletionActivationCount.Load() != activationBeforeSweep {
+				return true
+			}
+		}
+	}
 }
 
 // offerFolder does nothing when folderQueue is nil, which is the case when

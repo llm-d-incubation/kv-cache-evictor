@@ -72,6 +72,7 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 		folderQueue = make(chan string, cfg.FileQueueMaxSize)
 	}
 	deletionActive := &atomic.Bool{}
+	deletionActivationCount := &atomic.Uint64{}
 	pendingFilePaths := pending.NewPaths()
 	deletionLimiter := deleter.NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
 
@@ -91,12 +92,13 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 				pendingFilePaths,
 				workerLogger,
 				deletionLimiter,
+				deletionActivationCount,
 			)
 		})
 	}
 
 	startSupervisedWorker(runCtx, &workers, logger, "activator", func(ctx context.Context) error {
-		return runActivator(ctx, cfg, deletionActive, logger)
+		return runActivator(ctx, cfg, deletionActive, logger, deletionActivationCount)
 	})
 
 	startSupervisedWorker(runCtx, &workers, logger, "deleter", func(ctx context.Context) error {
@@ -189,7 +191,19 @@ func runWorker(ctx context.Context, worker func(context.Context) error) (err err
 	return worker(ctx)
 }
 
-func runActivator(ctx context.Context, cfg *config.Config, deletionActive *atomic.Bool, logger *slog.Logger) error {
+// runActivator turns deletion on at CLEANUP_THRESHOLD and off at TARGET_THRESHOLD.
+// The separate thresholds prevent rapid on/off changes while PVC usage is near one threshold.
+func runActivator(
+	ctx context.Context,
+	cfg *config.Config,
+	deletionActive *atomic.Bool,
+	logger *slog.Logger,
+	activationCounters ...*atomic.Uint64,
+) error {
+	var activationCounter *atomic.Uint64
+	if len(activationCounters) > 0 {
+		activationCounter = activationCounters[0]
+	}
 	ticker := time.NewTicker(cfg.LoggerInterval)
 	defer ticker.Stop()
 
@@ -200,6 +214,11 @@ func runActivator(ctx context.Context, cfg *config.Config, deletionActive *atomi
 		} else {
 			if usage.UsagePercent >= cfg.CleanupThreshold && !deletionActive.Load() {
 				deletionActive.Store(true)
+				// Record every activation, including a reactivation during one
+				// crawler sweep. A boolean alone cannot show that transition.
+				if activationCounter != nil {
+					activationCounter.Add(1)
+				}
 				logger.Warn(
 					"Deletion activated",
 					slog.Float64("usagePercent", usage.UsagePercent),
