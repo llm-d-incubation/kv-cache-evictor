@@ -680,6 +680,28 @@ func TestWaitForRescanDetectsReactivationDuringSweep(t *testing.T) {
 	}
 }
 
+func TestWaitForRescanPollingPath(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	activationCount := &atomic.Uint64{}
+	ready := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() {
+		done <- waitForRescanWithReady(ctx, time.Minute, activationCount, 0, ready)
+	}()
+	<-ready
+	activationCount.Add(1)
+
+	select {
+	case woke := <-done:
+		if !woke {
+			t.Fatal("rescan wait stopped without polling the activation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rescan wait did not wake from the polling path")
+	}
+}
+
 func TestWaitForQueueSlotBlocksWhileQueueIsFull(t *testing.T) {
 	fileQueue := make(chan string, 1)
 	fileQueue <- "full"

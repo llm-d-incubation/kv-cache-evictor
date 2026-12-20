@@ -458,6 +458,16 @@ func waitForRescan(
 	deletionActivationCount *atomic.Uint64,
 	activationBeforeSweep uint64,
 ) bool {
+	return waitForRescanWithReady(ctx, delay, deletionActivationCount, activationBeforeSweep, nil)
+}
+
+func waitForRescanWithReady(
+	ctx context.Context,
+	delay time.Duration,
+	deletionActivationCount *atomic.Uint64,
+	activationBeforeSweep uint64,
+	ready chan<- struct{},
+) bool {
 	if deletionActivationCount.Load() != activationBeforeSweep {
 		return true
 	}
@@ -465,6 +475,9 @@ func waitForRescan(
 	defer timer.Stop()
 	poll := time.NewTicker(queuePollInterval)
 	defer poll.Stop()
+	if ready != nil {
+		close(ready)
+	}
 
 	for {
 		select {
