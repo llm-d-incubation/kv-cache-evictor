@@ -52,6 +52,12 @@ TMP_FILE_MIN_AGE_MINUTES: {{ .Values.settings.tmpFileMinAgeMinutes | quote }}
 LOG_LEVEL: {{ .Values.settings.logLevel | quote }}
 LOG_FILE_PATH: {{ .Values.settings.logFilePath | quote }}
 STORAGE_EVENTS_ENDPOINT: {{ .Values.events.endpoint | quote }}
+FS_HEALTH_POD_IDENTIFIER: {{ .Values.events.fsHealthPodIdentifier | quote }}
+FS_HEALTH_PVC_NAMESPACE: {{ .Values.events.fsHealthPVCNamespace | quote }}
+FS_HEALTH_PVC_NAME: {{ .Values.events.fsHealthPVCName | quote }}
+FS_HEALTH_PROBE_INTERVAL_SECONDS: {{ .Values.events.fsHealthProbeIntervalSeconds | quote }}
+FS_HEALTH_PROBE_TIMEOUT_SECONDS: {{ .Values.events.fsHealthProbeTimeoutSeconds | quote }}
+FS_HEALTH_RESET_TIMEOUT_SECONDS: {{ .Values.events.fsHealthResetTimeoutSeconds | quote }}
 {{- end -}}
 
 {{- define "kv-cache-evictor.configChecksum" -}}

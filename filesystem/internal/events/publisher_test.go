@@ -58,6 +58,55 @@ func TestPublisherSendsBlockRemovedEvent(t *testing.T) {
 	}
 }
 
+func TestPublisherSendsFSHealthEvent(t *testing.T) {
+	endpoint := "inproc://pvc-evictor-fs-health-test"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	publisher, err := NewPublisher(ctx, endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = publisher.Close() }()
+
+	subscriber := zmq4.NewSub(ctx)
+	defer func() { _ = subscriber.Close() }()
+	if err := subscriber.SetOption(zmq4.OptionSubscribe, "kv@pod-a@_filesystem_health"); err != nil {
+		t.Fatal(err)
+	}
+	if err := subscriber.Dial(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	if err := publisher.PublishFSHealth(
+		ctx, "pod-a", "degraded", "llm-d-cache", "kv-cache-pvc",
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	messages := make(chan zmq4.Msg, 1)
+	errors := make(chan error, 1)
+	go func() {
+		message, err := subscriber.Recv()
+		if err != nil {
+			errors <- err
+			return
+		}
+		messages <- message
+	}()
+
+	select {
+	case message := <-messages:
+		assertFSHealthMessage(t, message)
+	case err := <-errors:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal("timeout waiting for filesystem health event")
+	}
+}
+
 // The service closes the publisher right after the deleter's final flush.
 // Events published just before Close must still reach the subscriber.
 func TestCloseDeliversRecentlyQueuedEvents(t *testing.T) {
@@ -167,5 +216,47 @@ func assertBlockRemovedMessage(t *testing.T, message zmq4.Msg) {
 	hashes, ok := event[1].([]any)
 	if !ok || len(hashes) != 1 || hashes[0] != uint64(42) {
 		t.Fatalf("hashes = %#v, want [42]", event[1])
+	}
+}
+
+func assertFSHealthMessage(t *testing.T, message zmq4.Msg) {
+	t.Helper()
+	if len(message.Frames) != 3 {
+		t.Fatalf("got %d frames, want 3", len(message.Frames))
+	}
+	if topic := string(message.Frames[0]); topic != "kv@pod-a@_filesystem_health" {
+		t.Fatalf("topic = %q", topic)
+	}
+	if sequence := message.Frames[1]; len(sequence) != 8 || sequence[7] != 1 {
+		t.Fatalf("sequence = %v, want big-endian 1", sequence)
+	}
+
+	var batch []any
+	if err := msgpack.Unmarshal(message.Frames[2], &batch); err != nil {
+		t.Fatal(err)
+	}
+	if len(batch) != 3 || batch[2] != nil {
+		t.Fatalf("batch = %#v, want three fields and nil data parallel rank", batch)
+	}
+	rawEvents, ok := batch[1].([]any)
+	if !ok || len(rawEvents) != 1 {
+		t.Fatalf("events = %#v, want one event", batch[1])
+	}
+	event, ok := rawEvents[0].([]any)
+	if !ok || len(event) != 5 ||
+		event[0] != "FSHealth" ||
+		event[1] != "filesystem" ||
+		event[2] != "shared_storage" ||
+		event[3] != "degraded" {
+		t.Fatalf(
+			"event = %#v, want FSHealth filesystem shared_storage degraded",
+			rawEvents[0],
+		)
+	}
+	identity, ok := event[4].(map[string]any)
+	if !ok ||
+		identity["pvc_namespace"] != "llm-d-cache" ||
+		identity["pvc_name"] != "kv-cache-pvc" {
+		t.Fatalf("PVC identity = %#v, want namespace/name", event[4])
 	}
 }

@@ -95,6 +95,31 @@ events:
   # tcp://*:5570. ZMQ TCP is not encrypted or authenticated.
   endpoint: ""
 
+  # FS_HEALTH_POD_IDENTIFIER. The health-event topic identifies this source.
+  # Use the router's index Pod identifier in sidecar mode. The default is the
+  # shared-storage pseudo-pod used by standalone cleanup events.
+  fsHealthPodIdentifier: SHARED_STORAGE
+
+  # FS_HEALTH_PVC_NAMESPACE. Namespace of the cache PVC reported in FSHealth
+  # events.
+  fsHealthPVCNamespace: ""
+
+  # FS_HEALTH_PVC_NAME. Name of the cache PVC reported in FSHealth events.
+  fsHealthPVCName: ""
+
+  # FS_HEALTH_PROBE_INTERVAL_SECONDS. How often the evictor repeats the
+  # current filesystem health state.
+  fsHealthProbeIntervalSeconds: 30.0
+
+  # FS_HEALTH_PROBE_TIMEOUT_SECONDS. A probe that does not finish within this
+  # time is reported as degraded.
+  fsHealthProbeTimeoutSeconds: 5.0
+
+  # FS_HEALTH_RESET_TIMEOUT_SECONDS. Maximum time the evictor waits for the
+  # filesystem cache cleanup. The evictor internal workers remain stopped
+  # while cleanup is running.
+  fsHealthResetTimeoutSeconds: 300.0
+
   service:
     # Creates a Service and containerPort for the event endpoint in standalone
     # mode. Set endpoint to a matching tcp://...:<port> value. In sidecar

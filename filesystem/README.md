@@ -105,6 +105,12 @@ Files whose access time is newer than `FILE_ACCESS_TIME_THRESHOLD_MINUTES` are p
 | `TMP_FILE_MIN_AGE_MINUTES` | `--tmp-file-min-age-minutes` | `1440.0` | Minimum temporary-file mtime age; 1440 minutes is 24 hours, and decimal minutes are allowed |
 | `LOG_FILE_PATH` | `--log-file-path` | empty | Additional append-only log file |
 | `STORAGE_EVENTS_ENDPOINT` | `--storage-events-endpoint` | empty | ZMQ endpoint for `BlockRemoved` events |
+| `FS_HEALTH_POD_IDENTIFIER` | `--fs-health-pod-identifier` | `SHARED_STORAGE` | Source identity in the `FSHealth` event topic |
+| `FS_HEALTH_PVC_NAMESPACE` | `--fs-health-pvc-namespace` | empty | Kubernetes namespace of the cache PVC |
+| `FS_HEALTH_PVC_NAME` | `--fs-health-pvc-name` | empty | Name of the cache PVC |
+| `FS_HEALTH_PROBE_INTERVAL_SECONDS` | `--fs-health-probe-interval-seconds` | `30.0` | How often the current filesystem health state is published |
+| `FS_HEALTH_PROBE_TIMEOUT_SECONDS` | `--fs-health-probe-timeout-seconds` | `5.0` | Probe timeout before filesystem health is reported as degraded |
+| `FS_HEALTH_RESET_TIMEOUT_SECONDS` | `--fs-health-reset-timeout-seconds` | `300.0` | Maximum wait for filesystem cache cleanup |
 
 `TARGET_THRESHOLD` must be lower than `CLEANUP_THRESHOLD`. The cache directory must be a relative path below `PVC_MOUNT_PATH`.
 `CLEANUP_THRESHOLD` and `TARGET_THRESHOLD` are percentages of the mounted filesystem’s usable capacity, not of `PVC.spec.resources.requests.storage`.
@@ -149,12 +155,44 @@ Do not leave `STORAGE_EVENTS_ENDPOINT` empty in this deployment: cleanup can rem
 without removal events, and the router storage-tier index can retain blocks that no longer exist.
 
 When `STORAGE_EVENTS_ENDPOINT` is set, the service opens a ZMQ PUB socket and publishes events after successful deletions.
-The topic is `kv@SHARED_STORAGE@<model-name>`. The model name is read from the model's `config.json` file.
+The `BlockRemoved` topic is `kv@SHARED_STORAGE@<model-name>`. The model name is read from the model's `config.json` file.
 If that metadata cannot be read after retries, the service skips that model's `.bin` files until the metadata is readable.
 It reads that model's `config.json` again after 30 seconds when another block from that model is a deletion candidate.
 Events for other models are not affected.
 If the publisher cannot start, the service stops so the Pod can restart and retry it.
 Eligible `.bin` files stay on disk until the publisher starts.
+
+The same socket also publishes `FSHealth` events on
+`kv@<FS_HEALTH_POD_IDENTIFIER>@_filesystem_health`; the default identifier is
+`SHARED_STORAGE`.
+The event body is:
+
+```json
+[
+  "FSHealth",
+  "filesystem",
+  "shared_storage",
+  "<state>",
+  {
+    "pvc_namespace": "<namespace>",
+    "pvc_name": "<pvc-name>"
+  }
+]
+```
+
+`state` is `functional`, `degraded`, or `recovering`. A probe
+writes, syncs, reads, and removes a temporary file. If the probe does not
+finish within `FS_HEALTH_PROBE_TIMEOUT_SECONDS`, the evictor publishes
+`degraded` immediately and repeats it while the blocked probe remains
+outstanding. After a degraded state, the first two successful probes publish
+`recovering`; the third successful probe publishes `functional` and starts
+filesystem cache cleanup at the same time. The crawler, deleter, folder
+cleaner, and activator stop when the filesystem becomes degraded and remain
+stopped during and after cleanup. If cleanup does not finish within
+`FS_HEALTH_RESET_TIMEOUT_SECONDS`, it remains a local cleanup failure; the
+filesystem health event is not changed.
+The health runner starts before the mount and cache-root waits, so an
+unavailable cache at startup is also reported as `degraded`.
 
 ZMQ `tcp://` event publishing is not encrypted or authenticated. It is disabled by default.
 In standalone mode, set `events.networkPolicy.enabled` and list the subscriber pods in `events.networkPolicy.from`.

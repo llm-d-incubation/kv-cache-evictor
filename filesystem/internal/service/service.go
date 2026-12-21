@@ -10,14 +10,21 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/cacheusers"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/cleaner"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/crawler"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/deleter"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/disk"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/events"
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/fshealth"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
 )
+
+type storageEventPublisher interface {
+	deleter.EventPublisher
+	fshealth.Publisher
+}
 
 const (
 	cacheRootWaitTimeout  = 5 * time.Minute
@@ -30,15 +37,9 @@ var (
 )
 
 func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
-	if err := waitForMount(ctx, cfg.PVCMountPath, logger); err != nil {
-		return err
-	}
 	cachePath := filepath.Join(cfg.PVCMountPath, cfg.CacheDirectory)
-	if err := waitForCacheRoot(ctx, cachePath, logger); err != nil {
-		return err
-	}
 
-	var publisher deleter.EventPublisher
+	var publisher storageEventPublisher
 	if cfg.StorageEventsEndpoint != "" {
 		// Not cancelled with ctx: the socket must stay open after SIGTERM so
 		// the deleter's final flush can still send its BlockRemoved events.
@@ -63,19 +64,77 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	fileQueue := make(chan string, cfg.FileQueueMaxSize)
+	cacheGate := cacheusers.NewGate()
+	deletionActive := &atomic.Bool{}
+	pendingFilePaths := pending.NewPaths()
+	var fileQueue chan string
+	var folderQueue chan string
+	deletionLimiter := deleter.NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
+	resetTimeout := cfg.FSHealthResetTimeout
+	if resetTimeout <= 0 {
+		resetTimeout = config.DefaultFSHealthResetTimeout
+	}
+	resetter := &cacheResetter{
+		cachePath:    cachePath,
+		logger:       logger,
+		gate:         cacheGate,
+		resetTimeout: resetTimeout,
+		discard: func() {
+			discardQueuedCacheWork(fileQueue, folderQueue, pendingFilePaths)
+		},
+		reset: func(ctx context.Context) error {
+			return resetCache(ctx, cachePath, logger)
+		},
+	}
+
+	var workers sync.WaitGroup
+	// The health runner starts before the mount waits so an unavailable PVC at
+	// startup is reported instead of silently blocking before the publisher is
+	// created.
+	startSupervisedWorker(runCtx, &workers, logger, "filesystem health", func(ctx context.Context) error {
+		runner := fshealth.NewRunner(
+			cfg.FSHealthPodIdentifier,
+			cfg.FSHealthPVCNamespace,
+			cfg.FSHealthPVCName,
+			cachePath,
+			publisher,
+			logger,
+			cfg.FSHealthProbeInterval,
+			cfg.FSHealthProbeTimeout,
+		)
+		runner.SetDegradedHandler(func() {
+			deletionActive.Store(false)
+			cacheGate.Pause()
+		})
+		runner.SetRecoveryCleanup(func(ctx context.Context) {
+			if cfg.DryRun {
+				logger.Info("Skipping filesystem cache cleanup in dry-run mode")
+				return
+			}
+			resetter.Start(ctx)
+		})
+		return runner.Run(ctx)
+	})
+
+	if err := waitForMount(runCtx, cfg.PVCMountPath, logger); err != nil {
+		cancel()
+		workers.Wait()
+		return err
+	}
+	if err := waitForCacheRoot(runCtx, cachePath, logger); err != nil {
+		cancel()
+		workers.Wait()
+		return err
+	}
+
+	fileQueue = make(chan string, cfg.FileQueueMaxSize)
 	// A nil folderQueue disables directory cleanup, including during dry runs.
 	// The crawler and deleter skip enqueueing when the queue is nil.
 	// The folder cleaner starts only when the queue is initialized.
-	var folderQueue chan string
 	if cfg.EnableDirCleanup && !cfg.DryRun {
 		folderQueue = make(chan string, cfg.FileQueueMaxSize)
 	}
-	deletionActive := &atomic.Bool{}
-	pendingFilePaths := pending.NewPaths()
-	deletionLimiter := deleter.NewDeletionLimiter(cfg.DeletionMaxFilesPerSecond)
 
-	var workers sync.WaitGroup
 	for workerID, moduloRange := range crawler.HexModuloRanges(cfg.NumCrawlerProcesses) {
 		workerID := workerID
 		moduloRange := moduloRange
@@ -91,27 +150,53 @@ func Run(ctx context.Context, cfg *config.Config, logger *slog.Logger) error {
 				pendingFilePaths,
 				workerLogger,
 				deletionLimiter,
+				cacheGate,
 			)
 		})
 	}
 
 	startSupervisedWorker(runCtx, &workers, logger, "activator", func(ctx context.Context) error {
-		return runActivator(ctx, cfg, deletionActive, logger)
+		return runActivator(ctx, cfg, deletionActive, logger, cacheGate)
 	})
 
 	startSupervisedWorker(runCtx, &workers, logger, "deleter", func(ctx context.Context) error {
-		return deleter.NewWithLimiter(cfg, publisher, pendingFilePaths, deletionLimiter).
-			Run(ctx, deletionActive, fileQueue, folderQueue, logger)
+		d := deleter.NewWithLimiter(cfg, publisher, pendingFilePaths, deletionLimiter)
+		d.SetCacheGate(cacheGate)
+		return d.Run(ctx, deletionActive, fileQueue, folderQueue, logger)
 	})
 
 	if folderQueue != nil {
 		startSupervisedWorker(runCtx, &workers, logger, "folder cleaner", func(ctx context.Context) error {
-			return cleaner.Run(ctx, cachePath, folderQueue, logger)
+			return cleaner.Run(ctx, cachePath, folderQueue, logger, cacheGate)
 		})
 	}
 
 	workers.Wait()
 	return nil
+}
+
+func discardQueuedCacheWork(
+	fileQueue <-chan string,
+	folderQueue <-chan string,
+	pendingPaths *pending.Paths,
+) {
+	for {
+		select {
+		case path := <-fileQueue:
+			pendingPaths.Remove(path)
+		default:
+			goto folders
+		}
+	}
+
+folders:
+	for {
+		select {
+		case <-folderQueue:
+		default:
+			return
+		}
+	}
 }
 
 func waitForCacheRoot(ctx context.Context, path string, logger *slog.Logger) error {
@@ -189,12 +274,30 @@ func runWorker(ctx context.Context, worker func(context.Context) error) (err err
 	return worker(ctx)
 }
 
-func runActivator(ctx context.Context, cfg *config.Config, deletionActive *atomic.Bool, logger *slog.Logger) error {
+func runActivator(
+	ctx context.Context,
+	cfg *config.Config,
+	deletionActive *atomic.Bool,
+	logger *slog.Logger,
+	cacheGates ...*cacheusers.Gate,
+) error {
+	var cacheGate *cacheusers.Gate
+	if len(cacheGates) > 0 {
+		cacheGate = cacheGates[0]
+	}
 	ticker := time.NewTicker(cfg.LoggerInterval)
 	defer ticker.Stop()
 
 	for {
+		if cacheGate != nil {
+			if err := cacheGate.Enter(ctx); err != nil {
+				return nil
+			}
+		}
 		usage, err := disk.UsageFromStatfs(cfg.PVCMountPath)
+		if cacheGate != nil {
+			cacheGate.Leave()
+		}
 		if err != nil {
 			logger.Warn("Cannot read PVC usage", slog.Any("error", err))
 		} else {
