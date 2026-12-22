@@ -198,12 +198,8 @@ func runActivator(
 	cfg *config.Config,
 	deletionActive *atomic.Bool,
 	logger *slog.Logger,
-	activationCounters ...*atomic.Uint64,
+	activationCount *atomic.Uint64,
 ) error {
-	var activationCounter *atomic.Uint64
-	if len(activationCounters) > 0 {
-		activationCounter = activationCounters[0]
-	}
 	ticker := time.NewTicker(cfg.LoggerInterval)
 	defer ticker.Stop()
 
@@ -216,9 +212,7 @@ func runActivator(
 				deletionActive.Store(true)
 				// Record every activation, including a reactivation during one
 				// crawler sweep. A boolean alone cannot show that transition.
-				if activationCounter != nil {
-					activationCounter.Add(1)
-				}
+				activationCount.Add(1)
 				logger.Warn(
 					"Deletion activated",
 					slog.Float64("usagePercent", usage.UsagePercent),

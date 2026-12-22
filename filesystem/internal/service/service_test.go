@@ -177,10 +177,11 @@ func TestRunActivatorActivatesDeletion(t *testing.T) {
 	assertValidHysteresis(t, cfg)
 
 	deletionActive := &atomic.Bool{}
+	activationCount := &atomic.Uint64{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		if err := runActivator(ctx, cfg, deletionActive, testLogger()); err != nil {
+		if err := runActivator(ctx, cfg, deletionActive, testLogger(), activationCount); err != nil {
 			t.Errorf("runActivator() = %v", err)
 		}
 		close(done)
@@ -281,10 +282,11 @@ func TestRunActivatorDeactivatesDeletion(t *testing.T) {
 
 	deletionActive := &atomic.Bool{}
 	deletionActive.Store(true)
+	activationCount := &atomic.Uint64{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		if err := runActivator(ctx, cfg, deletionActive, testLogger()); err != nil {
+		if err := runActivator(ctx, cfg, deletionActive, testLogger(), activationCount); err != nil {
 			t.Errorf("runActivator() = %v", err)
 		}
 		close(done)
