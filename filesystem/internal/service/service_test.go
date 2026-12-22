@@ -2,6 +2,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -176,10 +177,11 @@ func TestRunActivatorActivatesDeletion(t *testing.T) {
 	assertValidHysteresis(t, cfg)
 
 	deletionActive := &atomic.Bool{}
+	activationCount := &atomic.Uint64{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		if err := runActivator(ctx, cfg, deletionActive, testLogger()); err != nil {
+		if err := runActivator(ctx, cfg, deletionActive, testLogger(), activationCount); err != nil {
 			t.Errorf("runActivator() = %v", err)
 		}
 		close(done)
@@ -190,6 +192,74 @@ func TestRunActivatorActivatesDeletion(t *testing.T) {
 	}()
 
 	waitForCondition(t, func() bool { return deletionActive.Load() })
+}
+
+func TestRunActivatorIncrementsActivationCounter(t *testing.T) {
+	path := t.TempDir()
+	usageFile := filepath.Join(path, "usage-shift.bin")
+	lowUsage, err := disk.UsageFromStatfs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lowUsage.UsagePercent <= 0 || lowUsage.UsagePercent >= 100 {
+		t.Skipf("filesystem usage %v does not support an activation counter test", lowUsage.UsagePercent)
+	}
+
+	writeUsageFile(t, usageFile, 32<<20)
+	highUsage, err := disk.UsageFromStatfs(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageDelta := highUsage.UsagePercent - lowUsage.UsagePercent
+	if usageDelta <= 0 {
+		t.Skipf("filesystem usage did not change after writing the usage file: %v to %v", lowUsage.UsagePercent, highUsage.UsagePercent)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:     path,
+		CleanupThreshold: lowUsage.UsagePercent + usageDelta/2,
+		TargetThreshold:  lowUsage.UsagePercent + usageDelta/4,
+		LoggerInterval:   time.Millisecond,
+	}
+	assertValidHysteresis(t, cfg)
+
+	deletionActive := &atomic.Bool{}
+	activationCount := &atomic.Uint64{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		if err := runActivator(ctx, cfg, deletionActive, testLogger(), activationCount); err != nil {
+			t.Errorf("runActivator() = %v", err)
+		}
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitForCondition(t, func() bool {
+		return deletionActive.Load() && activationCount.Load() == 1
+	})
+	if got := activationCount.Load(); got != 1 {
+		t.Fatalf("activationCount = %d after initial activation, want 1", got)
+	}
+
+	if err := os.Remove(usageFile); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, func() bool { return !deletionActive.Load() })
+	if got := activationCount.Load(); got != 1 {
+		t.Fatalf("activationCount = %d after deactivation, want 1", got)
+	}
+
+	writeUsageFile(t, usageFile, 32<<20)
+	waitForCondition(t, func() bool {
+		return deletionActive.Load() && activationCount.Load() == 2
+	})
+	if got := activationCount.Load(); got != 2 {
+		t.Fatalf("activationCount = %d after reactivation, want 2", got)
+	}
 }
 
 func TestRunActivatorDeactivatesDeletion(t *testing.T) {
@@ -212,10 +282,11 @@ func TestRunActivatorDeactivatesDeletion(t *testing.T) {
 
 	deletionActive := &atomic.Bool{}
 	deletionActive.Store(true)
+	activationCount := &atomic.Uint64{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		if err := runActivator(ctx, cfg, deletionActive, testLogger()); err != nil {
+		if err := runActivator(ctx, cfg, deletionActive, testLogger(), activationCount); err != nil {
 			t.Errorf("runActivator() = %v", err)
 		}
 		close(done)
@@ -294,6 +365,33 @@ func assertValidHysteresis(t *testing.T, cfg *config.Config) {
 	t.Helper()
 	if cfg.TargetThreshold >= cfg.CleanupThreshold {
 		t.Fatalf("invalid hysteresis: target %v is not below cleanup %v", cfg.TargetThreshold, cfg.CleanupThreshold)
+	}
+}
+
+func writeUsageFile(t *testing.T, path string, size int64) {
+	t.Helper()
+
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffer := bytes.Repeat([]byte{1}, 1<<20)
+	remaining := size
+	for remaining > 0 {
+		written, err := file.Write(buffer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if written == 0 {
+			t.Fatal("wrote no filesystem usage data")
+		}
+		remaining -= int64(written)
+	}
+	if err := file.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 

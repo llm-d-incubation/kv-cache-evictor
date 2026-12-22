@@ -643,18 +643,62 @@ func TestScanOffersEmptyFlatRankDirectoryOnceAcrossCrawlers(t *testing.T) {
 
 func TestNextRescanDelay(t *testing.T) {
 	tests := []struct {
-		previous time.Duration
-		queued   int
-		want     time.Duration
+		previous       time.Duration
+		filesQueued    int
+		deletionActive bool
+		want           time.Duration
 	}{
-		{previous: time.Minute, queued: 1, want: time.Second},
-		{previous: time.Second, queued: 0, want: 2 * time.Second},
-		{previous: time.Minute, queued: 0, want: time.Minute},
+		{previous: time.Minute, filesQueued: 1, deletionActive: true, want: time.Second},
+		{previous: time.Second, filesQueued: 1, deletionActive: false, want: 2 * time.Second},
+		{previous: time.Second, filesQueued: 0, deletionActive: false, want: 2 * time.Second},
+		{previous: time.Minute, filesQueued: 0, deletionActive: true, want: time.Minute},
 	}
 	for _, test := range tests {
-		if got := nextRescanDelay(test.previous, test.queued); got != test.want {
-			t.Fatalf("nextRescanDelay(%v, %d) = %v, want %v", test.previous, test.queued, got, test.want)
+		if got := nextRescanDelay(test.previous, test.filesQueued, test.deletionActive); got != test.want {
+			t.Fatalf("nextRescanDelay(%v, %d, %t) = %v, want %v", test.previous, test.filesQueued, test.deletionActive, got, test.want)
 		}
+	}
+}
+
+func TestWaitForRescanWakesWhenDeletionActivatesDuringSweep(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	activationCount := &atomic.Uint64{}
+	activationCount.Add(1)
+	if !waitForRescan(ctx, time.Minute, activationCount, 0) {
+		t.Fatal("rescan wait stopped without the deletion activation")
+	}
+}
+
+func TestWaitForRescanDetectsReactivationDuringSweep(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	activationCount := &atomic.Uint64{}
+	activationCount.Add(2)
+	if !waitForRescan(ctx, time.Minute, activationCount, 0) {
+		t.Fatal("rescan wait stopped without the reactivation")
+	}
+}
+
+func TestWaitForRescanPollingPath(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	activationCount := &atomic.Uint64{}
+	ready := make(chan struct{})
+	done := make(chan bool, 1)
+	go func() {
+		done <- waitForRescanWithReady(ctx, time.Minute, activationCount, 0, ready)
+	}()
+	<-ready
+	activationCount.Add(1)
+
+	select {
+	case woke := <-done:
+		if !woke {
+			t.Fatal("rescan wait stopped without polling the activation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("rescan wait did not wake from the polling path")
 	}
 }
 
