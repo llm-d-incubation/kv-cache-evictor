@@ -3,18 +3,31 @@ package deleter
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	zmq4 "github.com/go-zeromq/zmq4"
+	"github.com/vmihailenco/msgpack/v5"
+
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/blockpath"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/events"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
 )
+
+var deleterEndpointSeq atomic.Uint64
+
+func intPtr(v int) *int {
+	return &v
+}
 
 func newTestDeleter(cfg *config.Config, publisher EventPublisher) (*Deleter, *pending.Paths) {
 	pendingPaths := pending.NewPaths()
@@ -342,18 +355,37 @@ func TestFlushSkipsFileAccessedSinceQueued(t *testing.T) {
 	}
 }
 
-type recordingPublisher struct {
-	hashes map[string][]uint64
+type recordedBatchCall struct {
+	modelName string
+	batch     []events.BlockRemovedEvent
 }
 
-func (p *recordingPublisher) PublishBlocksRemoved(_ context.Context, blockHashes []uint64, modelName string) error {
-	p.hashes[modelName] = append(p.hashes[modelName], blockHashes...)
+type recordingPublisher struct {
+	hashes map[string][]uint64
+	calls  []recordedBatchCall
+}
+
+func (p *recordingPublisher) PublishBlockRemovedBatch(_ context.Context, modelName string, batch []events.BlockRemovedEvent) error {
+	cloned := make([]events.BlockRemovedEvent, 0, len(batch))
+	for _, item := range batch {
+		var groupIdx *int
+		if item.GroupIdx != nil {
+			idx := *item.GroupIdx
+			groupIdx = &idx
+		}
+		cloned = append(cloned, events.BlockRemovedEvent{
+			BlockHashes: slices.Clone(item.BlockHashes),
+			GroupIdx:    groupIdx,
+		})
+		p.hashes[modelName] = append(p.hashes[modelName], item.BlockHashes...)
+	}
+	p.calls = append(p.calls, recordedBatchCall{modelName: modelName, batch: cloned})
 	return nil
 }
 
 type panickingPublisher struct{}
 
-func (p *panickingPublisher) PublishBlocksRemoved(context.Context, []uint64, string) error {
+func (p *panickingPublisher) PublishBlockRemovedBatch(context.Context, string, []events.BlockRemovedEvent) error {
 	panic("publisher failed")
 }
 
@@ -944,7 +976,315 @@ func TestFlushPublishesFullWidthBlockHashes(t *testing.T) {
 	if got := publisher.hashes["test-model"]; len(got) != 1 || got[0] != 0xd15d6c15b0f00a08 {
 		t.Fatalf("published hashes = %#x, want [0xd15d6c15b0f00a08]", got)
 	}
+	if len(publisher.calls) != 1 || len(publisher.calls[0].batch) != 1 ||
+		publisher.calls[0].batch[0].GroupIdx == nil || *publisher.calls[0].batch[0].GroupIdx != 0 {
+		t.Fatalf("published calls = %+v, want one group 0 event", publisher.calls)
+	}
 	if deleter.publisher == nil {
 		t.Fatal("event publishing was disabled")
+	}
+}
+
+func writeCacheFileInBucket(t *testing.T, cachePath, rankDir, first, second, name string) string {
+	t.Helper()
+	bucket := filepath.Join(cachePath, rankDir, first, second)
+	if err := os.MkdirAll(bucket, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(bucket, name)
+	if err := os.WriteFile(path, []byte("cache"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func assertBatchEvents(t *testing.T, got, want []events.BlockRemovedEvent) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d events, want %d: %+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if !slices.Equal(got[i].BlockHashes, want[i].BlockHashes) {
+			t.Fatalf("event[%d].BlockHashes = %v, want %v", i, got[i].BlockHashes, want[i].BlockHashes)
+		}
+		switch {
+		case want[i].GroupIdx == nil && got[i].GroupIdx != nil:
+			t.Fatalf("event[%d].GroupIdx = %d, want nil", i, *got[i].GroupIdx)
+		case want[i].GroupIdx != nil && (got[i].GroupIdx == nil || *got[i].GroupIdx != *want[i].GroupIdx):
+			t.Fatalf("event[%d].GroupIdx = %v, want %d", i, got[i].GroupIdx, *want[i].GroupIdx)
+		}
+	}
+}
+
+func TestFlushGroupsMixedGroupsAndSkipsMalformedGroupSuffixes(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	writeModelConfig(t, cachePath, "model_digest", "test-model")
+
+	groupless := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de", "0000000000000010.bin")
+	g0 := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g0", "0000000000000001.bin")
+	g1SameHash := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g1", "0000000000000001.bin")
+	g2a := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g2", "0000000000000020.bin")
+	g2b := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g2", "0000000000000021.bin")
+	badLeadingZero := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g01", "00000000000000b1.bin")
+	badNegative := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g-1", "00000000000000b2.bin")
+	badSuffix := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_x0", "00000000000000b3.bin")
+
+	batch := []string{g2a, badLeadingZero, g1SameHash, groupless, badNegative, g0, badSuffix, g2b}
+	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
+	cfg := &config.Config{
+		PVCMountPath:          root,
+		CacheDirectory:        "cache",
+		StorageEventsEndpoint: "tcp://127.0.0.1:5570",
+	}
+	deleter, pendingPaths := newTestDeleter(cfg, publisher)
+	for _, path := range batch {
+		if !pendingPaths.Add(path) {
+			t.Fatalf("failed to claim pending path %q", path)
+		}
+	}
+
+	deleter.flush(context.Background(), batch, make(chan string, 10), slog.New(slog.DiscardHandler))
+
+	for _, deleted := range []string{groupless, g0, g1SameHash, g2a, g2b} {
+		if _, err := os.Stat(deleted); !os.IsNotExist(err) {
+			t.Fatalf("valid file %q still exists: %v", deleted, err)
+		}
+	}
+	for _, retained := range []string{badLeadingZero, badNegative, badSuffix} {
+		if _, err := os.Stat(retained); err != nil {
+			t.Fatalf("malformed file %q was deleted: %v", retained, err)
+		}
+	}
+	if got := deleter.filesDeleted.Load(); got != 5 {
+		t.Fatalf("filesDeleted = %d, want 5", got)
+	}
+	if got := pendingPaths.Len(); got != 0 {
+		t.Fatalf("pendingPaths.Len() = %d, want 0", got)
+	}
+	if len(publisher.calls) != 1 || publisher.calls[0].modelName != "test-model" {
+		t.Fatalf("calls = %+v, want one call for test-model", publisher.calls)
+	}
+	assertBatchEvents(t, publisher.calls[0].batch, []events.BlockRemovedEvent{
+		{BlockHashes: []uint64{0x10}, GroupIdx: nil},
+		{BlockHashes: []uint64{0x1}, GroupIdx: intPtr(0)},
+		{BlockHashes: []uint64{0x1}, GroupIdx: intPtr(1)},
+		{BlockHashes: []uint64{0x20, 0x21}, GroupIdx: intPtr(2)},
+	})
+}
+
+func TestFlushMalformedGroupSuffixDoesNotConsumeRateLimitOrWaitForConfig(t *testing.T) {
+	setMetadataDelays(t, time.Hour, time.Hour)
+
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	badLeadingZero := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g01", "0000000000000001.bin")
+	badNegative := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g-1", "0000000000000002.bin")
+
+	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
+	cfg := &config.Config{
+		PVCMountPath:              root,
+		CacheDirectory:            "cache",
+		StorageEventsEndpoint:     "tcp://127.0.0.1:5570",
+		DeletionMaxFilesPerSecond: 1,
+	}
+	deleter, _ := newTestDeleter(cfg, publisher)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	deleter.flush(ctx, []string{badLeadingZero, badNegative}, make(chan string, 2), slog.New(slog.DiscardHandler))
+
+	if ctx.Err() != nil {
+		t.Fatal("flush waited for config.json on malformed group suffix paths")
+	}
+	if !deleter.limiter.nextSlot.IsZero() {
+		t.Fatal("malformed group suffix path consumed a deletion-rate slot")
+	}
+	for _, path := range []string{badLeadingZero, badNegative} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("malformed file %q was removed: %v", path, err)
+		}
+	}
+	if len(publisher.calls) != 0 {
+		t.Fatalf("published calls = %+v, want none", publisher.calls)
+	}
+}
+
+func TestFlushMultiModelMixedGroupsDeterministicOrder(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	writeModelConfig(t, cachePath, "model-a_digest", "model-a")
+	writeModelConfig(t, cachePath, "model-b_digest", "model-b")
+
+	bG1 := writeCacheFileInBucket(t, cachePath, "model-b_digest_r0", "abc", "de_g1", "00000000000000b1.bin")
+	aG0 := writeCacheFileInBucket(t, cachePath, "model-a_digest_r0", "abc", "de_g0", "00000000000000a0.bin")
+	bNil := writeCacheFileInBucket(t, cachePath, "model-b_digest_r0", "abc", "de", "00000000000000b0.bin")
+	aNil := writeCacheFileInBucket(t, cachePath, "model-a_digest_r0", "abc", "de", "00000000000000a9.bin")
+	aG2 := writeCacheFileInBucket(t, cachePath, "model-a_digest_r0", "abc", "de_g2", "00000000000000a2.bin")
+
+	publisher := &recordingPublisher{hashes: map[string][]uint64{}}
+	cfg := &config.Config{
+		PVCMountPath:          root,
+		CacheDirectory:        "cache",
+		StorageEventsEndpoint: "tcp://127.0.0.1:5570",
+	}
+	deleter, _ := newTestDeleter(cfg, publisher)
+	deleter.flush(context.Background(), []string{bG1, aG0, bNil, aNil, aG2}, make(chan string, 5), slog.New(slog.DiscardHandler))
+
+	if len(publisher.calls) != 2 {
+		t.Fatalf("got %d publish calls, want 2: %+v", len(publisher.calls), publisher.calls)
+	}
+	if publisher.calls[0].modelName != "model-a" {
+		t.Fatalf("first call model = %q, want model-a", publisher.calls[0].modelName)
+	}
+	assertBatchEvents(t, publisher.calls[0].batch, []events.BlockRemovedEvent{
+		{BlockHashes: []uint64{0xa9}, GroupIdx: nil},
+		{BlockHashes: []uint64{0xa0}, GroupIdx: intPtr(0)},
+		{BlockHashes: []uint64{0xa2}, GroupIdx: intPtr(2)},
+	})
+	if publisher.calls[1].modelName != "model-b" {
+		t.Fatalf("second call model = %q, want model-b", publisher.calls[1].modelName)
+	}
+	assertBatchEvents(t, publisher.calls[1].batch, []events.BlockRemovedEvent{
+		{BlockHashes: []uint64{0xb0}, GroupIdx: nil},
+		{BlockHashes: []uint64{0xb1}, GroupIdx: intPtr(1)},
+	})
+}
+
+func TestFlushEndToEndPublishesGroupedWireEvents(t *testing.T) {
+	endpoint := fmt.Sprintf("inproc://pvc-evictor-deleter-grouped-%d", deleterEndpointSeq.Add(1))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	publisher, err := events.NewPublisher(ctx, endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = publisher.Close() }()
+
+	subscriber := zmq4.NewSub(ctx)
+	defer func() { _ = subscriber.Close() }()
+	if err := subscriber.SetOption(zmq4.OptionSubscribe, "kv@SHARED_STORAGE@"); err != nil {
+		t.Fatal(err)
+	}
+	if err := subscriber.Dial(endpoint); err != nil {
+		t.Fatal(err)
+	}
+	msgCh := make(chan zmq4.Msg, 16)
+	errCh := make(chan error, 1)
+	go func() {
+		for {
+			msg, err := subscriber.Recv()
+			if err != nil {
+				if ctx.Err() == nil {
+					errCh <- err
+				}
+				return
+			}
+			msgCh <- msg
+		}
+	}()
+	// Wait deterministically for the SUB handshake before flushing real events.
+	probeDeadline := time.Now().Add(2 * time.Second)
+	var probeSeq uint64
+	for probeSeq == 0 {
+		if time.Now().After(probeDeadline) {
+			t.Fatal("timed out waiting for subscriber readiness")
+		}
+		if err := publisher.PublishBlockRemovedBatch(ctx, "ready-probe", []events.BlockRemovedEvent{{BlockHashes: []uint64{0}}}); err != nil {
+			t.Fatal(err)
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case msg := <-msgCh:
+			timer.Stop()
+			if string(msg.Frames[0]) == "kv@SHARED_STORAGE@ready-probe" {
+				probeSeq = binary.BigEndian.Uint64(msg.Frames[1])
+			}
+		case err := <-errCh:
+			timer.Stop()
+			t.Fatal(err)
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			t.Fatal("context cancelled waiting for subscriber readiness")
+		}
+	}
+
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "cache")
+	writeModelConfig(t, cachePath, "model_digest", "test-model")
+	groupless := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de", "0000000000000001.bin")
+	g0 := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g0", "0000000000000002.bin")
+	g1 := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g1", "0000000000000003.bin")
+	malformed := writeCacheFileInBucket(t, cachePath, "model_digest_r0", "abc", "de_g01", "00000000000000b1.bin")
+
+	cfg := &config.Config{
+		PVCMountPath:          root,
+		CacheDirectory:        "cache",
+		StorageEventsEndpoint: endpoint,
+		DirCleanupTTL:         0,
+	}
+	deleter, _ := newTestDeleter(cfg, publisher)
+	folderQueue := make(chan string, 10)
+	deleter.flush(ctx, []string{g1, malformed, groupless, g0}, folderQueue, slog.New(slog.DiscardHandler))
+
+	if _, err := os.Stat(malformed); err != nil {
+		t.Fatalf("malformed file was deleted: %v", err)
+	}
+	close(folderQueue)
+	var queuedDirs []string
+	for dir := range folderQueue {
+		queuedDirs = append(queuedDirs, dir)
+	}
+	slices.Sort(queuedDirs)
+	wantDirs := []string{
+		filepath.Join(cachePath, "model_digest_r0", "abc", "de"),
+		filepath.Join(cachePath, "model_digest_r0", "abc", "de_g0"),
+		filepath.Join(cachePath, "model_digest_r0", "abc", "de_g1"),
+	}
+	if !slices.Equal(queuedDirs, wantDirs) {
+		t.Fatalf("queuedDirs = %v, want %v", queuedDirs, wantDirs)
+	}
+
+	var msg zmq4.Msg
+	for {
+		select {
+		case candidate := <-msgCh:
+			if string(candidate.Frames[0]) == "kv@SHARED_STORAGE@test-model" {
+				msg = candidate
+			}
+		case err := <-errCh:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal("timeout waiting for BlockRemoved wire event")
+		}
+		if len(msg.Frames) > 0 {
+			break
+		}
+	}
+
+	if got := binary.BigEndian.Uint64(msg.Frames[1]); got <= probeSeq {
+		t.Fatalf("sequence = %d, want > probeSeq %d", got, probeSeq)
+	}
+	var batch []any
+	if err := msgpack.Unmarshal(msg.Frames[2], &batch); err != nil {
+		t.Fatal(err)
+	}
+	rawEvents := batch[1].([]any)
+	if len(rawEvents) != 3 {
+		t.Fatalf("got %d events in batch, want 3: %#v", len(rawEvents), rawEvents)
+	}
+	e0 := rawEvents[0].([]any)
+	e1 := rawEvents[1].([]any)
+	e2 := rawEvents[2].([]any)
+	if len(e0) != 3 || e0[0] != "BlockRemoved" || e0[1].([]any)[0] != uint64(1) {
+		t.Fatalf("groupless wire event = %#v, want 3-element array with hash 1", e0)
+	}
+	if len(e1) != 4 || e1[0] != "BlockRemoved" || e1[1].([]any)[0] != uint64(2) || e1[3] != int8(0) {
+		t.Fatalf("group 0 wire event = %#v, want 4-element array with hash 2 and group 0", e1)
+	}
+	if len(e2) != 4 || e2[0] != "BlockRemoved" || e2[1].([]any)[0] != uint64(3) || e2[3] != int8(1) {
+		t.Fatalf("group 1 wire event = %#v, want 4-element array with hash 3 and group 1", e2)
 	}
 }

@@ -52,3 +52,30 @@ func TestPathsConcurrentAdds(t *testing.T) {
 		t.Fatalf("successful concurrent Adds = %d, want 1", got)
 	}
 }
+
+func TestPathsDistinguishesSameBlockHashAcrossGroups(t *testing.T) {
+	paths := pending.NewPaths()
+	groupless := "/cache/model_r0/abc/de/0000000000000001.bin"
+	group0 := "/cache/model_r0/abc/de_g0/0000000000000001.bin"
+	group1 := "/cache/model_r0/abc/de_g1/0000000000000001.bin"
+
+	for _, path := range []string{groupless, group0, group1} {
+		if !paths.Add(path) {
+			t.Fatalf("Add(%q) returned false, want true", path)
+		}
+	}
+	if got := paths.Len(); got != 3 {
+		t.Fatalf("Len() = %d, want 3", got)
+	}
+
+	paths.Remove(group0)
+	if paths.Contains(group0) {
+		t.Fatalf("group0 remained pending after Remove")
+	}
+	if !paths.Contains(groupless) || !paths.Contains(group1) {
+		t.Fatalf("removing group0 affected sibling group paths")
+	}
+	if got := paths.Len(); got != 2 {
+		t.Fatalf("Len() after removing group0 = %d, want 2", got)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -898,6 +899,155 @@ func TestRepeatedScansDoNotQueuePendingPathTwice(t *testing.T) {
 	}
 	if stats.Queued != 2 {
 		t.Fatalf("queued %d paths after release, want 2", stats.Queued)
+	}
+}
+
+func TestScanMixedGroupsAndRejectsMalformedGroupSuffixWhenStorageEventsRequired(t *testing.T) {
+	root := t.TempDir()
+	firstBucket := filepath.Join(root, "cache", "model_digest_r0", "abc")
+	oldTime := time.Now().Add(-2 * time.Hour)
+
+	validBuckets := []string{"de", "de_g0", "de_g1"}
+	invalidBuckets := []string{"de_g01", "de_g-1", "de_G0", "de_x0"}
+	var wantQueued []string
+	for _, name := range validBuckets {
+		dir := filepath.Join(firstBucket, name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, "0000000000000001.bin")
+		writeFile(t, file, "cold")
+		if err := os.Chtimes(file, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		wantQueued = append(wantQueued, file)
+	}
+	for _, name := range invalidBuckets {
+		dir := filepath.Join(firstBucket, name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, "0000000000000002.bin")
+		writeFile(t, file, "cold")
+		if err := os.Chtimes(file, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	emptyGroup := filepath.Join(firstBucket, "de_g2")
+	if err := os.MkdirAll(emptyGroup, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:            root,
+		CacheDirectory:          "cache",
+		StorageEventsEndpoint:   "tcp://127.0.0.1:5570",
+		FileQueueMaxSize:        10,
+		FileQueueMinSize:        10,
+		FileAccessTimeThreshold: time.Hour,
+		HexBucketLen:            3,
+		DirCleanupTTL:           0,
+	}
+	fileQueue := make(chan string, 10)
+	folderQueue := make(chan string, 10)
+	stats := Stats{}
+	if err := scan(
+		context.Background(),
+		cfg,
+		filepath.Join(root, "cache"),
+		[2]uint64{0, 15},
+		&atomic.Bool{},
+		fileQueue,
+		folderQueue,
+		pending.NewPaths(),
+		&stats,
+		slog.New(slog.DiscardHandler),
+		testTmpCleaner(cfg, root),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	close(fileQueue)
+	var gotQueued []string
+	for path := range fileQueue {
+		gotQueued = append(gotQueued, path)
+	}
+	slices.Sort(gotQueued)
+	slices.Sort(wantQueued)
+	if !slices.Equal(gotQueued, wantQueued) {
+		t.Fatalf("queued files = %v, want %v", gotQueued, wantQueued)
+	}
+	if stats.InvalidEventCandidates != len(invalidBuckets) {
+		t.Fatalf("InvalidEventCandidates = %d, want %d", stats.InvalidEventCandidates, len(invalidBuckets))
+	}
+	close(folderQueue)
+	var gotFolders []string
+	for dir := range folderQueue {
+		gotFolders = append(gotFolders, dir)
+	}
+	if !slices.Equal(gotFolders, []string{emptyGroup}) {
+		t.Fatalf("queued empty folders = %v, want [%q]", gotFolders, emptyGroup)
+	}
+}
+
+func TestScanAllowsLegacyGrouplessAndGroupedInCleanupOnlyMode(t *testing.T) {
+	root := t.TempDir()
+	firstBucket := filepath.Join(root, "cache", "model_digest_r0", "abc")
+	oldTime := time.Now().Add(-2 * time.Hour)
+
+	var wantQueued []string
+	for _, name := range []string{"de", "de_g0", "de_g1"} {
+		dir := filepath.Join(firstBucket, name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, "0000000000000001.bin")
+		writeFile(t, file, "cold")
+		if err := os.Chtimes(file, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		wantQueued = append(wantQueued, file)
+	}
+
+	cfg := &config.Config{
+		PVCMountPath:            root,
+		CacheDirectory:          "cache",
+		StorageEventsEndpoint:   "",
+		FileQueueMaxSize:        10,
+		FileQueueMinSize:        10,
+		FileAccessTimeThreshold: time.Hour,
+		HexBucketLen:            3,
+	}
+	fileQueue := make(chan string, 10)
+	stats := Stats{}
+	if err := scan(
+		context.Background(),
+		cfg,
+		filepath.Join(root, "cache"),
+		[2]uint64{0, 15},
+		&atomic.Bool{},
+		fileQueue,
+		nil,
+		pending.NewPaths(),
+		&stats,
+		slog.New(slog.DiscardHandler),
+		testTmpCleaner(cfg, root),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	close(fileQueue)
+	var gotQueued []string
+	for path := range fileQueue {
+		gotQueued = append(gotQueued, path)
+	}
+	slices.Sort(gotQueued)
+	slices.Sort(wantQueued)
+	if !slices.Equal(gotQueued, wantQueued) {
+		t.Fatalf("queued files = %v, want %v", gotQueued, wantQueued)
+	}
+	if stats.InvalidEventCandidates != 0 {
+		t.Fatalf("InvalidEventCandidates = %d, want 0", stats.InvalidEventCandidates)
 	}
 }
 

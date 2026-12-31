@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,9 +17,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	zmq4 "github.com/go-zeromq/zmq4"
+	"github.com/vmihailenco/msgpack/v5"
+
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/disk"
 )
+
+var serviceEndpointSeq atomic.Uint64
 
 func TestRunDirectoryCleanupRespectsDryRun(t *testing.T) {
 	for _, tc := range []struct {
@@ -397,4 +404,328 @@ func writeUsageFile(t *testing.T, path string, size int64) {
 
 func testLogger() *slog.Logger {
 	return slog.New(slog.DiscardHandler)
+}
+
+func TestRunEndToEndMixedGroupEvictionAndCleanup(t *testing.T) {
+	root := t.TempDir()
+	usage, err := disk.UsageFromStatfs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.UsagePercent <= 0 {
+		// Fresh tmpfs mounts start at 0% used; seed a non-cache sibling file so
+		// hysteresis thresholds remain valid without skipping the test.
+		writeUsageFile(t, filepath.Join(root, "usage-seed.bin"), 4<<20)
+		usage, err = disk.UsageFromStatfs(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if usage.UsagePercent <= 0 || usage.UsagePercent >= 100 {
+		t.Skipf("filesystem usage %v does not support an end-to-end eviction test", usage.UsagePercent)
+	}
+
+	cachePath := filepath.Join(root, "cache")
+	if err := os.MkdirAll(cachePath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := fmt.Sprintf("inproc://pvc-evictor-service-mixed-groups-%d", serviceEndpointSeq.Add(1))
+	cfg := config.Config{
+		PVCMountPath:          root,
+		CacheDirectory:        "cache",
+		CleanupThreshold:      activationCleanupThreshold(usage.UsagePercent),
+		TargetThreshold:       activationTargetThreshold(usage.UsagePercent),
+		NumCrawlerProcesses:   1,
+		LoggerInterval:        time.Millisecond,
+		FileQueueMaxSize:      16,
+		FileQueueMinSize:      16,
+		DeletionBatchSize:     3,
+		HexBucketLen:          3,
+		EnableDirCleanup:      true,
+		DirCleanupTTL:         0,
+		StorageEventsEndpoint: endpoint,
+	}
+	assertValidHysteresis(t, &cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, &cfg, testLogger()) }()
+
+	subCtx, subCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer subCancel()
+	subscriber := zmq4.NewSub(subCtx)
+	defer func() { _ = subscriber.Close() }()
+	if err := subscriber.SetOption(zmq4.OptionSubscribe, "kv@SHARED_STORAGE@"); err != nil {
+		t.Fatal(err)
+	}
+	dialDeadline := time.Now().Add(2 * time.Second)
+	for {
+		err = subscriber.Dial(endpoint)
+		if err == nil {
+			break
+		}
+		if time.Now().After(dialDeadline) {
+			t.Fatalf("failed to dial publisher endpoint %q: %v", endpoint, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	type observedEvent struct {
+		fieldCount int
+		hasGroup   bool
+		groupIdx   uint64
+		hashes     []uint64
+	}
+	var (
+		mu       sync.Mutex
+		observed []observedEvent
+		recvErr  error
+	)
+	probeReady := make(chan struct{}, 1)
+	recvDone := make(chan struct{})
+	go func() {
+		defer close(recvDone)
+		for {
+			msg, err := subscriber.Recv()
+			if err != nil {
+				if subCtx.Err() == nil {
+					mu.Lock()
+					recvErr = err
+					mu.Unlock()
+				}
+				return
+			}
+			topic := string(msg.Frames[0])
+			if topic == "kv@SHARED_STORAGE@probe-model" {
+				select {
+				case probeReady <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			if topic != "kv@SHARED_STORAGE@test-model" {
+				continue
+			}
+			var batch []any
+			if err := msgpack.Unmarshal(msg.Frames[2], &batch); err != nil {
+				mu.Lock()
+				recvErr = err
+				mu.Unlock()
+				return
+			}
+			for _, raw := range batch[1].([]any) {
+				ev := raw.([]any)
+				var hashes []uint64
+				for _, h := range ev[1].([]any) {
+					hashes = append(hashes, h.(uint64))
+				}
+				entry := observedEvent{fieldCount: len(ev), hashes: hashes}
+				if len(ev) >= 4 {
+					entry.hasGroup = true
+					switch v := ev[3].(type) {
+					case int8:
+						if v < 0 {
+							mu.Lock()
+							recvErr = fmt.Errorf("negative group_idx %d", v)
+							mu.Unlock()
+							return
+						}
+						entry.groupIdx = uint64(v)
+					case uint64:
+						entry.groupIdx = v
+					default:
+						mu.Lock()
+						recvErr = fmt.Errorf("unexpected group_idx type %T (%#v)", ev[3], ev[3])
+						mu.Unlock()
+						return
+					}
+				}
+				mu.Lock()
+				observed = append(observed, entry)
+				mu.Unlock()
+			}
+		}
+	}()
+
+	// Stage canary batches matching DeletionBatchSize until the subscriber
+	// receives a probe-model event, confirming the ZMQ SUB handshake is live.
+	probeDir := filepath.Join(cachePath, "probe_digest")
+	if err := os.MkdirAll(probeDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(probeDir, "config.json"), []byte(`{"model_name":"probe-model"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-2 * time.Hour)
+	probeDeadline := time.Now().Add(5 * time.Second)
+	for attempt := 0; ; attempt++ {
+		select {
+		case <-probeReady:
+			goto ready
+		default:
+		}
+		if time.Now().After(probeDeadline) {
+			t.Fatal("timed out waiting for probe-model subscription readiness")
+		}
+		stagedProbe := filepath.Join(root, fmt.Sprintf("staged_probe_%d", attempt))
+		probeBucket := filepath.Join(stagedProbe, "abc", "de")
+		if err := os.MkdirAll(probeBucket, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		var probeFiles []string
+		rankName := fmt.Sprintf("probe_digest_r%d", attempt)
+		for _, name := range []string{"0000000000000001.bin", "0000000000000002.bin", "0000000000000003.bin"} {
+			path := filepath.Join(probeBucket, name)
+			if err := os.WriteFile(path, []byte("probe"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(path, oldTime, oldTime); err != nil {
+				t.Fatal(err)
+			}
+			probeFiles = append(probeFiles, filepath.Join(cachePath, rankName, "abc", "de", name))
+		}
+		if err := os.Rename(stagedProbe, filepath.Join(cachePath, rankName)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			select {
+			case <-probeReady:
+				goto ready
+			default:
+			}
+			mu.Lock()
+			currentErr := recvErr
+			mu.Unlock()
+			if currentErr != nil {
+				t.Fatalf("subscriber failed during readiness probe: %v", currentErr)
+			}
+			allDeleted := true
+			for _, file := range probeFiles {
+				if _, err := os.Stat(file); !os.IsNotExist(err) {
+					allDeleted = false
+					break
+				}
+			}
+			if allDeleted || time.Now().After(probeDeadline) {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+ready:
+
+	modelDir := filepath.Join(cachePath, "model_digest")
+	if err := os.MkdirAll(modelDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(modelDir, "config.json"), []byte(`{"model_name":"test-model"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage the rank tree outside cachePath and rename it atomically so the
+	// crawler sees all buckets together.
+	stagedRank := filepath.Join(root, "staged_model_digest_r0")
+	for _, spec := range []struct {
+		bucket string
+		file   string
+	}{
+		{bucket: "de", file: "0000000000000001.bin"},
+		{bucket: "de_g0", file: "0000000000000002.bin"},
+		{bucket: "de_g1", file: "0000000000000003.bin"},
+		{bucket: "de_g01", file: "00000000000000b1.bin"},
+		{bucket: "de_g-1", file: "00000000000000b2.bin"},
+	} {
+		dir := filepath.Join(stagedRank, "abc", spec.bucket)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, spec.file)
+		if err := os.WriteFile(path, []byte("cache"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rankDir := filepath.Join(cachePath, "model_digest_r0")
+	if err := os.Rename(stagedRank, rankDir); err != nil {
+		t.Fatal(err)
+	}
+
+	validDirs := []string{
+		filepath.Join(rankDir, "abc", "de"),
+		filepath.Join(rankDir, "abc", "de_g0"),
+		filepath.Join(rankDir, "abc", "de_g1"),
+	}
+	malformedFiles := []string{
+		filepath.Join(rankDir, "abc", "de_g01", "00000000000000b1.bin"),
+		filepath.Join(rankDir, "abc", "de_g-1", "00000000000000b2.bin"),
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		allDirsGone := true
+		for _, dir := range validDirs {
+			if _, err := os.Stat(dir); !os.IsNotExist(err) {
+				allDirsGone = false
+				break
+			}
+		}
+		mu.Lock()
+		eventCount := len(observed)
+		currentErr := recvErr
+		mu.Unlock()
+		if currentErr != nil {
+			t.Fatalf("subscriber failed: %v", currentErr)
+		}
+		if allDirsGone && eventCount >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for mixed-group eviction: allDirsGone=%v eventCount=%d", allDirsGone, eventCount)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cancel()
+	subCancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run() = %v, want nil", err)
+	}
+	<-recvDone
+
+	for _, file := range malformedFiles {
+		if _, err := os.Stat(file); err != nil {
+			t.Fatalf("malformed file %q was removed: %v", file, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observed) != 3 {
+		t.Fatalf("observed %d BlockRemoved events, want 3: %+v", len(observed), observed)
+	}
+	seen := make(map[string]observedEvent, 3)
+	for _, ev := range observed {
+		for _, hash := range ev.hashes {
+			if hash == 0xb1 || hash == 0xb2 {
+				t.Fatalf("emitted event for malformed path hash %#x: %+v", hash, observed)
+			}
+		}
+		if !ev.hasGroup {
+			seen["nil"] = ev
+		} else {
+			seen[fmt.Sprintf("g%d", ev.groupIdx)] = ev
+		}
+	}
+	if ev, ok := seen["nil"]; !ok || ev.fieldCount != 3 || !slices.Equal(ev.hashes, []uint64{1}) {
+		t.Fatalf("groupless event = %+v (present=%v), want 3-element array [1]", ev, ok)
+	}
+	if ev, ok := seen["g0"]; !ok || ev.fieldCount != 4 || !slices.Equal(ev.hashes, []uint64{2}) {
+		t.Fatalf("group 0 event = %+v (present=%v), want 4-element array [2]", ev, ok)
+	}
+	if ev, ok := seen["g1"]; !ok || ev.fieldCount != 4 || !slices.Equal(ev.hashes, []uint64{3}) {
+		t.Fatalf("group 1 event = %+v (present=%v), want 4-element array [3]", ev, ok)
+	}
 }

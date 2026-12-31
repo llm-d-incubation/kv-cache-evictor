@@ -22,6 +22,7 @@ var (
 type RemovalCandidate struct {
 	BlockHash       uint64
 	ModelConfigPath string
+	GroupIdx        *int
 }
 
 // RemovalCandidateForPath returns the event fields that a path supports.
@@ -31,13 +32,14 @@ func RemovalCandidateForPath(cachePath, path string) (RemovalCandidate, bool) {
 	if !ok {
 		return RemovalCandidate{}, false
 	}
-	modelConfigPath, ok := ModelConfigPath(cachePath, path)
+	modelConfigPath, groupIdx, ok := parseEventPath(cachePath, path)
 	if !ok {
 		return RemovalCandidate{}, false
 	}
 	return RemovalCandidate{
 		BlockHash:       blockHash,
 		ModelConfigPath: modelConfigPath,
+		GroupIdx:        groupIdx,
 	}, true
 }
 
@@ -62,20 +64,69 @@ func BlockHashFromPath(path string) (uint64, bool) {
 // The legacy recursive layout is intentionally not supported here because it
 // has no config.json from which to read the model name.
 func ModelConfigPath(cachePath, path string) (string, bool) {
+	modelConfigPath, _, ok := parseEventPath(cachePath, path)
+	return modelConfigPath, ok
+}
+
+func parseEventPath(cachePath, path string) (string, *int, bool) {
 	relative, err := filepath.Rel(cachePath, path)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(os.PathSeparator)) {
-		return "", false
+		return "", nil, false
 	}
 	parts := strings.Split(relative, string(os.PathSeparator))
 	if len(parts) != 4 {
-		return "", false
+		return "", nil, false
 	}
 
 	match := rankDirPattern.FindStringSubmatch(parts[0])
 	if match == nil || !isHexBucketName(parts[1], 2, 4) {
-		return "", false
+		return "", nil, false
 	}
-	return filepath.Join(cachePath, match[1], "config.json"), true
+	groupIdx, ok := parseSecondBucket(parts[2])
+	if !ok {
+		return "", nil, false
+	}
+	return filepath.Join(cachePath, match[1], "config.json"), groupIdx, true
+}
+
+func parseSecondBucket(name string) (*int, bool) {
+	bucket, suffix, hasSuffix := strings.Cut(name, "_")
+	if !isHexBucketName(bucket, 2, 4) {
+		return nil, false
+	}
+	if !hasSuffix {
+		return nil, true
+	}
+	digits, ok := strings.CutPrefix(suffix, "g")
+	if !ok {
+		return nil, false
+	}
+	groupIdx, ok := parseCanonicalNonNegativeInt(digits)
+	if !ok {
+		return nil, false
+	}
+	return &groupIdx, true
+}
+
+// parseCanonicalNonNegativeInt accepts canonical base-10 non-negative integers
+// ("0", "1", "12", ...) fitting in Go int (0 .. math.MaxInt).
+func parseCanonicalNonNegativeInt(raw string) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	if len(raw) > 1 && raw[0] == '0' {
+		return 0, false
+	}
+	for i := range len(raw) {
+		if raw[i] < '0' || raw[i] > '9' {
+			return 0, false
+		}
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 0 {
+		return 0, false
+	}
+	return value, true
 }
 
 func isHexBucketName(name string, minLen, maxLen int) bool {

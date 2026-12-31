@@ -7,12 +7,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/blockpath"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/config"
+	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/events"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/filemeta"
 	"github.com/llm-d-incubation/kv-cache-evictor/filesystem/internal/pending"
 )
@@ -32,7 +34,7 @@ var (
 )
 
 type EventPublisher interface {
-	PublishBlocksRemoved(ctx context.Context, blockHashes []uint64, modelName string) error
+	PublishBlockRemovedBatch(ctx context.Context, modelName string, batch []events.BlockRemovedEvent) error
 }
 
 type Deleter struct {
@@ -165,7 +167,7 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 		return
 	}
 
-	events := make(map[string][]uint64)
+	removedByModel := make(map[string][]events.BlockRemovedEvent)
 	parents := make(map[string]struct{})
 	// parentModTimes holds the mtime each parent directory had before this
 	// batch deleted anything from it. Deleting a file updates the mtime of its
@@ -196,21 +198,19 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 		}
 		var (
 			eventCandidate blockpath.RemovalCandidate
-			blockHash      uint64
-			blockHashOK    bool
+			candidateOK    bool
 			modelName      string
 			modelNameOK    bool
 		)
 		if storageEventsRequired {
-			eventCandidate, blockHashOK = blockpath.RemovalCandidateForPath(d.cachePath, path)
-			blockHash = eventCandidate.BlockHash
-			if blockHashOK {
+			eventCandidate, candidateOK = blockpath.RemovalCandidateForPath(d.cachePath, path)
+			if candidateOK {
 				modelName, modelNameOK = d.modelNameWithRetry(ctx, path, logger)
 			}
-			if !blockHashOK || !modelNameOK {
+			if !candidateOK || !modelNameOK {
 				logger.Debug("Skipping cache file because storage event metadata is unavailable",
 					slog.String("cacheFile", path),
-					slog.Bool("blockHashValid", blockHashOK),
+					slog.Bool("candidateValid", candidateOK),
 					slog.Bool("modelNameValid", modelNameOK),
 				)
 				continue
@@ -245,8 +245,11 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 			parents[parent] = struct{}{}
 		}
 
-		if d.publisher != nil && blockHashOK && modelNameOK {
-			events[modelName] = append(events[modelName], blockHash)
+		if d.publisher != nil && candidateOK && modelNameOK {
+			removedByModel[modelName] = append(removedByModel[modelName], events.BlockRemovedEvent{
+				BlockHashes: []uint64{eventCandidate.BlockHash},
+				GroupIdx:    eventCandidate.GroupIdx,
+			})
 		}
 	}
 
@@ -257,9 +260,20 @@ func (d *Deleter) flush(ctx context.Context, batch []string, folderQueue chan<- 
 		case <-ctx.Done():
 		}
 	}
-	if d.publisher != nil {
-		for modelName, hashes := range events {
-			if err := d.publisher.PublishBlocksRemoved(ctx, hashes, modelName); err != nil {
+	if d.publisher != nil && len(removedByModel) > 0 {
+		models := make([]string, 0, len(removedByModel))
+		for modelName := range removedByModel {
+			models = append(models, modelName)
+		}
+		slices.Sort(models)
+
+		for _, modelName := range models {
+			modelBatch, err := events.GroupBlockRemovedEvents(removedByModel[modelName])
+			if err != nil {
+				logger.Warn("Cannot group BlockRemoved events", slog.String("model", modelName), slog.Any("error", err))
+				continue
+			}
+			if err := d.publisher.PublishBlockRemovedBatch(ctx, modelName, modelBatch); err != nil {
 				logger.Warn("Cannot publish BlockRemoved event", slog.String("model", modelName), slog.Any("error", err))
 			}
 		}
